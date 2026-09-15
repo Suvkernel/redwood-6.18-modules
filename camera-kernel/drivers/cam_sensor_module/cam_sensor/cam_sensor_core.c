@@ -912,29 +912,28 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 				CAM_SENSOR_PACKET_OPCODE_SENSOR_POWERON_REG);
 			if (rc < 0) {
 				if (!client_name ||
-					(strcmp(DP_SENSOR_LT7911D_NAME, s_ctrl->io_master_info.client->name) &&
-					strcmp(HDMI_BDG_LT6911UXE_NAME, s_ctrl->io_master_info.client->name))) {
+					(strcmp(DP_SENSOR_LT7911D_NAME, client_name) &&
+					strcmp(HDMI_BDG_LT6911UXE_NAME, client_name))) {
 					CAM_ERR(CAM_SENSOR, "PowerOn REG_WR failed");
 					cam_sensor_power_down(s_ctrl);
 					goto free_power_settings;
 				}
 			}
-			if (!strcmp(HDMI_BDG_LT6911UXE_NAME,s_ctrl->io_master_info.client->name))
-			{
-				cam_hdmi_bdg_lt6911uxe_set_cam_ctrl(s_ctrl);
-			}
-			if (!strcmp(HDMI_GXC_SENSOR_NAME,s_ctrl->io_master_info.client->name) ||
-				!strcmp(HDMI_UXC_SENSOR_NAME,s_ctrl->io_master_info.client->name))
-			{
-				cam_hdmi_bdg_set_cam_ctrl(s_ctrl);
-			}
-			if (!strcmp(DP_SENSOR_LT7911D_NAME,s_ctrl->io_master_info.client->name))
-			{
-				cam_dp_bdg_lt7911d_set_cam_ctrl(s_ctrl);
-			}
-			if (!strcmp(DP_SENSOR_NAME,s_ctrl->io_master_info.client->name))
-			{
-				cam_dp_bdg_set_cam_ctrl(s_ctrl);
+			/* Bridge hooks require a Linux I2C client. */
+			if (client_name) {
+				if (!strcmp(HDMI_BDG_LT6911UXE_NAME, client_name)) {
+					cam_hdmi_bdg_lt6911uxe_set_cam_ctrl(s_ctrl);
+				}
+				if (!strcmp(HDMI_GXC_SENSOR_NAME, client_name) ||
+					!strcmp(HDMI_UXC_SENSOR_NAME, client_name)) {
+					cam_hdmi_bdg_set_cam_ctrl(s_ctrl);
+				}
+				if (!strcmp(DP_SENSOR_LT7911D_NAME, client_name)) {
+					cam_dp_bdg_lt7911d_set_cam_ctrl(s_ctrl);
+				}
+				if (!strcmp(DP_SENSOR_NAME, client_name)) {
+					cam_dp_bdg_set_cam_ctrl(s_ctrl);
+				}
 			}
 		}
 
