@@ -22,9 +22,9 @@
 #include <trace/hooks/sched.h>
 #include "kernel/sched/sched.h"
 
-static unsigned int mode;
+static unsigned int mode = 1;
 module_param(mode, uint, 0644);
-MODULE_PARM_DESC(mode, "Frequency signal: 0 PELT (off), 1 window load, 2 the higher of the two");
+MODULE_PARM_DESC(mode, "Frequency signal: 0 PELT, 1 window load (default), 2 the higher of the two");
 
 static unsigned int window_ms = 8;
 module_param(window_ms, uint, 0644);
