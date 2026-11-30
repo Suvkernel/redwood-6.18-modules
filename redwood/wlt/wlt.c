@@ -7,8 +7,13 @@
  * on each CPU in fixed windows, scaled by the clock they ran at, and lets
  * schedutil pick the frequency from the busier of the last complete window and
  * the current one. The clock follows work up within the window it arrives in
- * and comes down one window after it ends. RT, deadline, uclamp and the DVFS
- * headroom are applied the way schedutil applies them.
+ * and comes down one window after it ends. RT util, deadline bandwidth and
+ * uclamp are applied the way schedutil applies them; rt_window=1 counts RT and
+ * deadline run time in the windows instead, which on redwood raised the little
+ * cores' idle clock (short periodic RT work peaks above its average), so it is
+ * off by default. The headroom over the window load shrinks above a zone near
+ * the top of each cluster, where the OPPs cost the most voltage for the least
+ * extra work.
  *
  * Task placement is untouched; CASS and the kernel still use PELT for it.
  */
@@ -41,6 +46,39 @@ MODULE_PARM_DESC(headroom_big_pct, "Clock headroom on the big cores, in % (100-1
 static unsigned int headroom_prime_pct = 125;
 module_param(headroom_prime_pct, uint, 0644);
 MODULE_PARM_DESC(headroom_prime_pct, "Clock headroom on the biggest cores, in % (100-150)");
+
+static unsigned int rt_window;
+module_param(rt_window, uint, 0644);
+MODULE_PARM_DESC(rt_window, "Count RT and deadline run time in the window (1) instead of adding PELT RT util (0, default)");
+
+static unsigned int zone_pct = 65;
+module_param(zone_pct, uint, 0644);
+MODULE_PARM_DESC(zone_pct, "Start of the top zone, in % of the CPU's capacity (0 = off, 50-100)");
+
+static unsigned int zone_headroom_pct = 110;
+module_param(zone_headroom_pct, uint, 0644);
+MODULE_PARM_DESC(zone_headroom_pct, "Clock headroom inside the top zone, in % (100-150)");
+
+/*
+ * @act with headroom: the cluster's headroom up to the zone, then the smaller
+ * zone headroom, held at the zone start where the two meet so the result never
+ * goes down as @act goes up.
+ */
+static unsigned long wlt_apply_headroom(unsigned long act, unsigned long cap,
+					unsigned int hr)
+{
+	unsigned int zp = READ_ONCE(zone_pct);
+	unsigned long full = act * hr / 100, zone;
+	unsigned int zhr;
+
+	if (!zp)
+		return full;
+	zone = cap * clamp_t(unsigned int, zp, 50, 100) / 100;
+	if (full <= zone)
+		return full;
+	zhr = clamp_t(unsigned int, READ_ONCE(zone_headroom_pct), 100, hr);
+	return max(zone, act * zhr / 100);
+}
 
 /* The biggest cores have full capacity, the big ones at least half of it */
 static unsigned int wlt_headroom(int cpu)
@@ -127,10 +165,13 @@ static void wlt_sched_switch(void *unused, bool preempt, struct task_struct *pre
 	int cpu = smp_processor_id();
 	struct wlt_cpu *w = per_cpu_ptr(&wlt_cpu, cpu);
 	u64 now = sched_clock();
-	bool fair = !is_idle_task(next) && !rt_prio(next->prio) && !dl_prio(next->prio);
+	bool busy = !is_idle_task(next);
+
+	if (busy && !READ_ONCE(rt_window))
+		busy = !rt_prio(next->prio) && !dl_prio(next->prio);
 
 	wlt_account(w, cpu, now, wlt_window_ns());
-	WRITE_ONCE(w->busy_since, fair ? now : 0);
+	WRITE_ONCE(w->busy_since, busy ? now : 0);
 }
 
 /*
@@ -168,11 +209,13 @@ static void wlt_map_util_freq(void *unused, unsigned long util, unsigned long fr
 {
 	unsigned int m = READ_ONCE(mode);
 	unsigned long perf = 0, hr;
+	unsigned int rtw;
 	u64 win, now, last, cur;
 	int cpu;
 
 	if (!m || !cap)
 		return;
+	rtw = READ_ONCE(rt_window);
 
 	win = wlt_window_ns();
 	now = sched_clock();
@@ -185,8 +228,9 @@ static void wlt_map_util_freq(void *unused, unsigned long util, unsigned long fr
 
 		wlt_read(cpu, now, win, &last, &cur);
 		act = div64_u64(max(last, cur) * cpu_cap, win);
-		act += READ_ONCE(rq->avg_rt.util_avg);
-		act = act * hr / 100;
+		if (!rtw)
+			act += READ_ONCE(rq->avg_rt.util_avg);
+		act = wlt_apply_headroom(act, cpu_cap, hr);
 
 		/* As sugov_effective_cpu_perf(): uclamp and deadline bandwidth */
 		lo = max(uclamp_rq_get(rq, UCLAMP_MIN), cpu_bw_dl(rq));
