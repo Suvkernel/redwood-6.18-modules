@@ -32,7 +32,31 @@ MODULE_PARM_DESC(window_ms, "Window length in ms (2-50)");
 
 static unsigned int headroom_pct = 125;
 module_param(headroom_pct, uint, 0644);
-MODULE_PARM_DESC(headroom_pct, "Clock headroom over the window load, in % (100-150)");
+MODULE_PARM_DESC(headroom_pct, "Clock headroom over the window load on the little cores, in % (100-150)");
+
+static unsigned int headroom_big_pct = 125;
+module_param(headroom_big_pct, uint, 0644);
+MODULE_PARM_DESC(headroom_big_pct, "Clock headroom on the big cores, in % (100-150)");
+
+static unsigned int headroom_prime_pct = 125;
+module_param(headroom_prime_pct, uint, 0644);
+MODULE_PARM_DESC(headroom_prime_pct, "Clock headroom on the biggest cores, in % (100-150)");
+
+/* The biggest cores have full capacity, the big ones at least half of it */
+static unsigned int wlt_headroom(int cpu)
+{
+	unsigned long cap = arch_scale_cpu_capacity(cpu);
+	unsigned int pct;
+
+	if (cap >= SCHED_CAPACITY_SCALE)
+		pct = READ_ONCE(headroom_prime_pct);
+	else if (cap >= SCHED_CAPACITY_SCALE / 2)
+		pct = READ_ONCE(headroom_big_pct);
+	else
+		pct = READ_ONCE(headroom_pct);
+
+	return clamp_t(unsigned int, pct, 100, 150);
+}
 
 struct wlt_cpu {
 	u64 win_start;	/* start of the current window */
@@ -152,7 +176,7 @@ static void wlt_map_util_freq(void *unused, unsigned long util, unsigned long fr
 
 	win = wlt_window_ns();
 	now = sched_clock();
-	hr = clamp_t(unsigned int, READ_ONCE(headroom_pct), 100, 150);
+	hr = wlt_headroom(policy->cpu);
 
 	for_each_cpu(cpu, policy->cpus) {
 		struct rq *rq = cpu_rq(cpu);
