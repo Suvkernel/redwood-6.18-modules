@@ -53,6 +53,11 @@ module_param(shallow_idle, bool, 0644);
 MODULE_PARM_DESC(shallow_idle,
 		 "Between idle CPUs of one size, take the one in the shallower idle state");
 
+static bool rt_preempt_bg = true;
+module_param(rt_preempt_bg, bool, 0644);
+MODULE_PARM_DESC(rt_preempt_bg,
+		 "An RT task may preempt background work on a little CPU instead of waking a big one");
+
 /* The foreground app runs in a latency sensitive group */
 static inline bool cass_foreground(struct task_struct *p)
 {
@@ -256,6 +261,32 @@ static void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync)
 	c->cap_no_therm = c->cap_orig - min(c->hard_util, c->cap_orig - 1);
 }
 
+/*
+ * A little CPU running only background CFS work takes an RT task at once:
+ * the RT task preempts it on the spot, sooner than a big CPU leaves a power
+ * collapse, and the big cluster stays down. The foreground app's own
+ * threads and other RT or deadline work are never displaced.
+ */
+static bool cass_rt_bg_cpu(int cpu)
+{
+	struct rq *rq = cpu_rq(cpu);
+	struct task_struct *curr;
+	bool ret;
+
+	if (!READ_ONCE(rt_preempt_bg) ||
+	    arch_scale_cpu_capacity(cpu) != arch_scale_cpu_capacity(0) ||
+	    READ_ONCE(rq->rt.rt_nr_running) || READ_ONCE(rq->dl.dl_nr_running))
+		return false;
+
+	rcu_read_lock();
+	curr = READ_ONCE(rq->curr);
+	ret = !is_idle_task(curr) && !rt_task(curr) && !dl_task(curr) &&
+	      !task_group(curr)->latency_sensitive;
+	rcu_read_unlock();
+
+	return ret;
+}
+
 /* The prime CPU is the last one when its capacity differs from the CPU before it */
 static inline bool cass_prime_cpu(const struct cass_cpu_cand *c)
 {
@@ -406,7 +437,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		/* For sync wakes the waker's CPU counts as idle if current is its only task */
 		curr->cpu = cpu;
 		if ((sync && cpu == this_cpu && rq->nr_running == 1) ||
-		    cass_idle_cpu(cpu, p)) {
+		    cass_idle_cpu(cpu, p) || (rt && cass_rt_bg_cpu(cpu))) {
 			/* Idle CPUs win unless @p is boosted past this floor or it is the prime */
 			if (!has_idle &&
 			    uc_min <= cass_min_freq_cap(cpu, curr->cap_orig) &&
