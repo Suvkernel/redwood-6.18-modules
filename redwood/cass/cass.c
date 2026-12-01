@@ -43,6 +43,16 @@ static bool sync_wake = true;
 module_param(sync_wake, bool, 0644);
 MODULE_PARM_DESC(sync_wake, "A sync wakee takes the waker's CPU when the waker is the only task there");
 
+static unsigned int fg_small_pct = 50;
+module_param(fg_small_pct, uint, 0644);
+MODULE_PARM_DESC(fg_small_pct,
+		 "Foreground tasks lighter than this % of a little CPU take the smaller idle CPU too, 0 off");
+
+static bool shallow_idle = true;
+module_param(shallow_idle, bool, 0644);
+MODULE_PARM_DESC(shallow_idle,
+		 "Between idle CPUs of one size, take the one in the shallower idle state");
+
 /* The foreground app runs in a latency sensitive group */
 static inline bool cass_foreground(struct task_struct *p)
 {
@@ -287,6 +297,11 @@ static bool cass_cpu_better(const struct cass_cpu_cand *a,
 	    cass_cmp(b->cap_orig, a->cap_orig))
 		goto done;
 
+	/* Between idle CPUs of one size, the shallower idle state wakes sooner and for less */
+	if (READ_ONCE(shallow_idle) && a->exit_lat && b->exit_lat &&
+	    a->cap_orig == b->cap_orig && cass_cmp(b->exit_lat, a->exit_lat))
+		goto done;
+
 	/* Prefer the CPU with lower relative utilization */
 	if (cass_cmp(b->util, a->util))
 		goto done;
@@ -318,6 +333,31 @@ done:
 #undef cass_eq
 }
 
+/*
+ * The PowerHAL lifts the prime CPU's minimum clock to its maximum only for
+ * an app launch; nothing else pins it there. A thermal cap lowers both, so
+ * compare with the current maximum, not the hardware one.
+ */
+static inline bool cass_launch_boost(void)
+{
+	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(nr_cpu_ids - 1);
+
+	return policy && READ_ONCE(policy->min) >= READ_ONCE(policy->max);
+}
+
+/*
+ * A foreground task that would use less than fg_small_pct of a little CPU,
+ * boost included, runs there without being late, so it needn't wake a big
+ * or prime CPU. App launches keep the faster CPUs.
+ */
+static inline bool cass_fg_light(unsigned long p_util, unsigned long uc_min)
+{
+	unsigned int pct = READ_ONCE(fg_small_pct);
+
+	return pct && max(p_util, uc_min) * 100 < arch_scale_cpu_capacity(0) * pct &&
+	       !cass_launch_boost();
+}
+
 static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 			 unsigned long p_util, bool rt)
 {
@@ -330,11 +370,12 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 
 	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
 
-	/* The foreground app takes the faster idle CPU */
+	/* The foreground app takes the faster idle CPU, unless its task is light */
 	if (rt)
 		small = READ_ONCE(rt_mode) == 2;
 	else
-		small = READ_ONCE(small_idle) && !cass_foreground(p);
+		small = READ_ONCE(small_idle) &&
+			(!cass_foreground(p) || cass_fg_light(p_util, uc_min));
 
 	/* The waker sleeps next, so its CPU frees up without an idle exit or a migration */
 	if (sync && !rt && READ_ONCE(sync_wake) && in_task() &&
@@ -498,18 +539,6 @@ static void cass_cpu_util_cfs_boost(void *unused, int cpu, unsigned long *ret)
 	/* Busy share times the capacity at the current clock = the work the cluster did */
 	busy = div64_u64(busy * cap * per_cpu(arch_freq_scale, cpu), win * SCHED_CAPACITY_SCALE);
 	*ret = max_t(unsigned long, util, min_t(unsigned long, busy, cap));
-}
-
-/*
- * The PowerHAL lifts the prime CPU's minimum clock to its maximum only for
- * an app launch; nothing else pins it there. A thermal cap lowers both, so
- * compare with the current maximum, not the hardware one.
- */
-static inline bool cass_launch_boost(void)
-{
-	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(nr_cpu_ids - 1);
-
-	return policy && READ_ONCE(policy->min) >= READ_ONCE(policy->max);
 }
 
 static void cass_post_init_entity_util_avg(void *unused, struct sched_entity *se)
