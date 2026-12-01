@@ -58,6 +58,11 @@ module_param(rt_preempt_bg, bool, 0644);
 MODULE_PARM_DESC(rt_preempt_bg,
 		 "An RT task may preempt background work on a little CPU instead of waking a big one");
 
+static bool boost_margin = true;
+module_param(boost_margin, bool, 0644);
+MODULE_PARM_DESC(boost_margin,
+		 "A uclamp minimum above 80% of a CPU counts as overloading it, so the task takes a bigger CPU");
+
 /* The foreground app runs in a latency sensitive group */
 static inline bool cass_foreground(struct task_struct *p)
 {
@@ -467,6 +472,15 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 
 		/* What the CPU governor sees; tells whether a throttled CPU is overloaded */
 		curr->eff_util = max(curr->util + curr->hard_util, uc_min);
+
+		/*
+		 * A boost that needs a CPU's top OPPs runs at their worst voltage
+		 * for the work: count it as overloading that CPU, so a bigger CPU
+		 * meets it from a low clock. Boosts within the usual 80% margin
+		 * are left alone.
+		 */
+		if (READ_ONCE(boost_margin) && uc_min * 1280 > curr->cap_max * 1024)
+			curr->eff_util = max(curr->eff_util, curr->cap_max + 1);
 
 		/* Clamp the utilization to the minimum performance threshold */
 		if (curr->util < uc_min)
