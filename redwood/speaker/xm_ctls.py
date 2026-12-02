@@ -197,6 +197,13 @@ sub(c, """	ret = snd_soc_add_component_controls(component, aw88261_controls,
 	if (ret)
 		return ret;
 
+	/*
+	 * The modem and the ADSP carry a call while the CPUs suspend, so keep a
+	 * playing amp on. The stream widget and the output are its endpoints.
+	 */
+	snd_soc_dapm_ignore_suspend(dapm, "Speaker_Playback");
+	snd_soc_dapm_ignore_suspend(dapm, "DAC Output");
+
 	return aw88261_add_xm_controls(component);
 }""")
 # The vendor tuning leaves 2.1 dB of attenuation on the speakers (Music) and
