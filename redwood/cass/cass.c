@@ -9,6 +9,11 @@
 #include <linux/cpufreq.h>
 #include <linux/cpuidle.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/pm_qos.h>
+#include <linux/soc/qcom/panel_event_notifier.h>
+#include <linux/workqueue.h>
+#include <drm/drm_panel.h>
 #include <linux/sched/clock.h>
 #include <linux/sysctl.h>
 #include <trace/events/sched.h>
@@ -57,6 +62,31 @@ static bool rt_preempt_bg = true;
 module_param(rt_preempt_bg, bool, 0644);
 MODULE_PARM_DESC(rt_preempt_bg,
 		 "An RT task may preempt background work on a little CPU instead of waking a big one");
+
+static bool screen_off_little = true;
+module_param(screen_off_little, bool, 0644);
+MODULE_PARM_DESC(screen_off_little,
+		 "With the screen off, light unboosted tasks stay on the little CPUs");
+
+static unsigned int screen_off_fit_pct = 80;
+module_param(screen_off_fit_pct, uint, 0644);
+MODULE_PARM_DESC(screen_off_fit_pct,
+		 "With the screen off, a task lighter than this % of a little CPU counts as light");
+
+static unsigned int screen_off_big_khz = 1228800;
+module_param(screen_off_big_khz, uint, 0644);
+MODULE_PARM_DESC(screen_off_big_khz, "Big cluster clock cap with the screen off in kHz, 0 off");
+
+static unsigned int screen_off_prime_khz = 1056000;
+module_param(screen_off_prime_khz, uint, 0644);
+MODULE_PARM_DESC(screen_off_prime_khz, "Prime cluster clock cap with the screen off in kHz, 0 off");
+
+static bool cass_screen_off;
+module_param_named(screen_off, cass_screen_off, bool, 0444);
+MODULE_PARM_DESC(screen_off, "The screen is off (read only)");
+
+/* The CPUs of the smallest capacity, set once the panel is found */
+static struct cpumask cass_little_mask;
 
 /* The foreground app runs in a latency sensitive group */
 static inline bool cass_foreground(struct task_struct *p)
@@ -395,11 +425,21 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	/* Initialize @best such that @best always has a valid CPU at the end */
 	struct cass_cpu_cand cands[2], *best = cands;
 	int this_cpu = raw_smp_processor_id();
+	const struct cpumask *cand_mask = p->cpus_ptr;
+	struct cpumask little_only;
 	unsigned long uc_min;
 	bool has_idle = false, small;
 	int cidx = 0, cpu;
 
 	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
+
+	/* With the screen off, light unboosted work stays on the little CPUs */
+	if (!rt && !uc_min && READ_ONCE(cass_screen_off) && READ_ONCE(screen_off_little) &&
+	    cpumask_and(&little_only, p->cpus_ptr, &cass_little_mask) &&
+	    cpumask_intersects(&little_only, cpu_active_mask) &&
+	    p_util * 100 < arch_scale_cpu_capacity(cpumask_first(&little_only)) *
+			   READ_ONCE(screen_off_fit_pct))
+		cand_mask = &little_only;
 
 	/* The foreground app takes the faster idle CPU, unless its task is light */
 	if (rt)
@@ -411,14 +451,14 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	/* The waker sleeps next, so its CPU frees up without an idle exit or a migration */
 	if (sync && !rt && READ_ONCE(sync_wake) && in_task() &&
 	    cpu_rq(this_cpu)->nr_running == 1 && !rt_task(current) &&
-	    cpumask_test_cpu(this_cpu, p->cpus_ptr) &&
+	    cpumask_test_cpu(this_cpu, cand_mask) &&
 	    cpumask_test_cpu(this_cpu, cpu_active_mask) &&
 	    uc_min <= arch_scale_cpu_capacity(this_cpu) &&
 	    cass_fits(p_util, this_cpu))
 		return this_cpu;
 
 	/* Not preemptible here, so idle_get_state() needs no rcu_read_lock() */
-	for_each_cpu_and(cpu, p->cpus_ptr, cpu_active_mask) {
+	for_each_cpu_and(cpu, cand_mask, cpu_active_mask) {
 		struct cass_cpu_cand *curr = &cands[cidx];
 		struct cpuidle_state *idle_state;
 		struct rq *rq = cpu_rq(cpu);
@@ -610,6 +650,129 @@ static const struct ctl_table cass_sched_boost_table[] = {
 	},
 };
 
+/*
+ * Screen state from the panel: with the screen off, light work stays on the
+ * little CPUs and the big clusters get a clock cap, so background work and
+ * idle wakeups don't run up the big cores.
+ */
+static struct freq_qos_request cass_big_qos, cass_prime_qos;
+static bool cass_big_qos_on, cass_prime_qos_on;
+static void *cass_panel_cookie;
+static int cass_panel_tries;
+
+static void cass_caps_update(struct work_struct *work)
+{
+	bool off = READ_ONCE(cass_screen_off);
+	unsigned int big = READ_ONCE(screen_off_big_khz);
+	unsigned int prime = READ_ONCE(screen_off_prime_khz);
+
+	if (cass_big_qos_on)
+		freq_qos_update_request(&cass_big_qos,
+					off && big ? big : FREQ_QOS_MAX_DEFAULT_VALUE);
+	if (cass_prime_qos_on)
+		freq_qos_update_request(&cass_prime_qos,
+					off && prime ? prime : FREQ_QOS_MAX_DEFAULT_VALUE);
+}
+static DECLARE_WORK(cass_caps_work, cass_caps_update);
+
+static void cass_panel_event(enum panel_event_notifier_tag tag,
+			     struct panel_event_notification *notification, void *data)
+{
+	bool off;
+
+	if (!notification)
+		return;
+
+	switch (notification->notif_type) {
+	case DRM_PANEL_EVENT_UNBLANK:
+		/* Lift the limits as early as the panel tells */
+		off = false;
+		break;
+	case DRM_PANEL_EVENT_BLANK:
+	case DRM_PANEL_EVENT_BLANK_LP:
+		if (notification->notif_data.early_trigger)
+			return;
+		off = true;
+		break;
+	default:
+		return;
+	}
+
+	if (READ_ONCE(cass_screen_off) == off)
+		return;
+	WRITE_ONCE(cass_screen_off, off);
+	schedule_work(&cass_caps_work);
+}
+
+static void cass_add_cap(struct freq_qos_request *req, bool *on, int cpu)
+{
+	struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+
+	if (!policy)
+		return;
+	if (freq_qos_add_request(&policy->constraints, req, FREQ_QOS_MAX,
+				 FREQ_QOS_MAX_DEFAULT_VALUE) >= 0)
+		*on = true;
+	cpufreq_cpu_put(policy);
+}
+
+static void cass_panel_find(struct work_struct *work);
+static DECLARE_DELAYED_WORK(cass_panel_work, cass_panel_find);
+
+static void cass_panel_find(struct work_struct *work)
+{
+	unsigned long cap, min_cap = ULONG_MAX, max_cap = 0;
+	int cpu, big_cpu = -1, prime_cpu = -1;
+	struct device_node *np, *pnode;
+	struct drm_panel *panel;
+	void *cookie;
+
+	np = of_find_node_by_path("/soc/qcom,dsi-display-primary");
+	pnode = np ? of_parse_phandle(np, "qcom,dsi-default-panel", 0) : NULL;
+	of_node_put(np);
+	if (!pnode) {
+		pr_info("sched_cass: no primary panel, not following the screen\n");
+		return;
+	}
+	panel = of_drm_find_panel(pnode);
+	of_node_put(pnode);
+	if (IS_ERR(panel)) {
+		if (++cass_panel_tries < 60)
+			schedule_delayed_work(&cass_panel_work, 2 * HZ);
+		return;
+	}
+
+	for_each_possible_cpu(cpu) {
+		cap = arch_scale_cpu_capacity(cpu);
+		min_cap = min(min_cap, cap);
+		max_cap = max(max_cap, cap);
+	}
+	for_each_possible_cpu(cpu) {
+		cap = arch_scale_cpu_capacity(cpu);
+		if (cap == min_cap)
+			cpumask_set_cpu(cpu, &cass_little_mask);
+		else if (cap == max_cap && prime_cpu < 0)
+			prime_cpu = cpu;
+		else if (cap != max_cap && big_cpu < 0)
+			big_cpu = cpu;
+	}
+	if (big_cpu >= 0)
+		cass_add_cap(&cass_big_qos, &cass_big_qos_on, big_cpu);
+	if (prime_cpu >= 0 && max_cap != min_cap)
+		cass_add_cap(&cass_prime_qos, &cass_prime_qos_on, prime_cpu);
+
+	cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
+					       PANEL_EVENT_NOTIFIER_CLIENT_SCHED,
+					       panel, cass_panel_event, NULL);
+	if (IS_ERR(cookie)) {
+		pr_warn("sched_cass: panel notifier failed: %ld\n", PTR_ERR(cookie));
+		return;
+	}
+	cass_panel_cookie = cookie;
+	pr_info("sched_cass: following the screen, little CPUs %*pbl\n",
+		cpumask_pr_args(&cass_little_mask));
+}
+
 static int __init sched_cass_init(void)
 {
 	int ret;
@@ -633,8 +796,13 @@ static int __init sched_cass_init(void)
 	if (ret)
 		return ret;
 
-	return register_trace_android_rvh_post_init_entity_util_avg(cass_post_init_entity_util_avg,
-								    NULL);
+	ret = register_trace_android_rvh_post_init_entity_util_avg(cass_post_init_entity_util_avg,
+								   NULL);
+	if (ret)
+		return ret;
+
+	schedule_delayed_work(&cass_panel_work, 0);
+	return 0;
 }
 module_init(sched_cass_init);
 
