@@ -76,12 +76,27 @@ MODULE_PARM_DESC(screen_off_fit_pct,
 static bool active_little = true;
 module_param(active_little, bool, 0644);
 MODULE_PARM_DESC(active_little,
-		 "With the screen on, light unboosted work outside the foreground app stays on the little CPUs");
+		 "With the screen on, light unboosted work stays on the little CPUs");
 
-static unsigned int active_fit_pct = 50;
+static unsigned int active_fit_pct = 80;
 module_param(active_fit_pct, uint, 0644);
 MODULE_PARM_DESC(active_fit_pct,
 		 "With the screen on, a task outside the foreground app lighter than this % of a little CPU counts as light");
+
+static unsigned int active_fg_pct = 30;
+module_param(active_fg_pct, uint, 0644);
+MODULE_PARM_DESC(active_fg_pct,
+		 "With the screen on, a foreground task lighter than this % of a little CPU stays there too, 0 off");
+
+static unsigned int little_spill_pct = 80;
+module_param(little_spill_pct, uint, 0644);
+MODULE_PARM_DESC(little_spill_pct,
+		 "Light work leaves the little CPUs only once none is idle or below this % busy");
+
+static bool prime_last = true;
+module_param(prime_last, bool, 0644);
+MODULE_PARM_DESC(prime_last,
+		 "The prime CPU takes only work too heavy or boosted for a big CPU, or when the others are full");
 
 static unsigned int screen_off_big_khz = 1228800;
 module_param(screen_off_big_khz, uint, 0644);
@@ -95,8 +110,9 @@ static bool cass_screen_off;
 module_param_named(screen_off, cass_screen_off, bool, 0444);
 MODULE_PARM_DESC(screen_off, "The screen is off (read only)");
 
-/* The CPUs of the smallest capacity, set once the panel is found */
+/* The CPUs of the smallest capacity and the single fastest one, set once the panel is found */
 static struct cpumask cass_little_mask;
+static int cass_prime = -1;
 
 /* The foreground app runs in a latency sensitive group */
 static inline bool cass_foreground(struct task_struct *p)
@@ -429,6 +445,81 @@ static inline bool cass_fg_light(unsigned long p_util, unsigned long uc_min)
 	       !cass_launch_boost();
 }
 
+/*
+ * Light unboosted CFS work belongs on the little CPUs: everything with the
+ * screen off; with the screen on, work outside the foreground app and the
+ * foreground app's own light threads, app launches aside.
+ */
+static bool cass_light(struct task_struct *p, unsigned long p_util)
+{
+	unsigned long little = arch_scale_cpu_capacity(cpumask_first(&cass_little_mask));
+	unsigned int pct = 0;
+
+	if (cpumask_empty(&cass_little_mask) || uclamp_eff_value(p, UCLAMP_MIN))
+		return false;
+
+	if (READ_ONCE(cass_screen_off)) {
+		if (READ_ONCE(screen_off_little))
+			pct = READ_ONCE(screen_off_fit_pct);
+	} else if (READ_ONCE(active_little)) {
+		if (!task_group(p)->latency_sensitive)
+			pct = READ_ONCE(active_fit_pct);
+		else if (!cass_launch_boost())
+			pct = READ_ONCE(active_fg_pct);
+	}
+
+	return pct && p_util * 100 < little * pct;
+}
+
+/* A CPU in @mask is idle or has room for @add more utilization below little_spill_pct */
+static bool cass_room(const struct cpumask *mask, struct task_struct *p,
+			     unsigned long add)
+{
+	unsigned int pct = READ_ONCE(little_spill_pct);
+	int cpu;
+
+	for_each_cpu_and(cpu, mask, cpu_active_mask) {
+		struct rq *rq = cpu_rq(cpu);
+		unsigned long util;
+
+		if (cass_idle_cpu(cpu, p))
+			return true;
+
+		util = max_t(unsigned long, READ_ONCE(rq->cfs.avg.util_avg),
+			     READ_ONCE(rq->cfs.avg.util_est) & ~UTIL_AVG_UNCHANGED);
+		util += cpu_util_rt(rq) + cpu_util_dl(rq) + cpu_util_irq(rq) + add;
+		if (util * 100 < arch_scale_cpu_capacity(cpu) * pct)
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * The prime CPU is for work a big CPU can't carry: too heavy for one, boosted
+ * past one, or the foreground app during a launch. Everything else leaves it
+ * in power collapse while another CPU is idle or has room.
+ */
+static bool cass_skip_prime(struct task_struct *p, unsigned long p_util,
+			    const struct cpumask *mask, struct cpumask *rest)
+{
+	int prime = READ_ONCE(cass_prime);
+	unsigned long big;
+
+	if (!READ_ONCE(prime_last) || prime < 0 || !cpumask_test_cpu(prime, mask))
+		return false;
+
+	big = arch_scale_cpu_capacity(prime - 1);
+	if (big >= arch_scale_cpu_capacity(prime) ||
+	    uclamp_eff_value(p, UCLAMP_MIN) > big || !cass_fits(p_util, prime - 1) ||
+	    (cass_launch_boost() && task_group(p)->latency_sensitive))
+		return false;
+
+	cpumask_copy(rest, mask);
+	cpumask_clear_cpu(prime, rest);
+	return cass_room(rest, p, p_util);
+}
+
 static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 			 unsigned long p_util, bool rt)
 {
@@ -436,33 +527,20 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	struct cass_cpu_cand cands[2], *best = cands;
 	int this_cpu = raw_smp_processor_id();
 	const struct cpumask *cand_mask = p->cpus_ptr;
-	struct cpumask little_only;
+	struct cpumask little_only, no_prime;
 	unsigned long uc_min;
 	bool has_idle = false, small;
 	int cidx = 0, cpu;
 
 	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
 
-	/*
-	 * Light unboosted work stays on the little CPUs: everything with the
-	 * screen off, and work outside the foreground app with the screen on,
-	 * so services, binder threads and kworkers don't wake the big cores.
-	 */
-	if (!rt && !uc_min) {
-		unsigned int pct = 0;
-
-		if (READ_ONCE(cass_screen_off)) {
-			if (READ_ONCE(screen_off_little))
-				pct = READ_ONCE(screen_off_fit_pct);
-		} else if (READ_ONCE(active_little) && !task_group(p)->latency_sensitive) {
-			pct = READ_ONCE(active_fit_pct);
-		}
-
-		if (pct && cpumask_and(&little_only, p->cpus_ptr, &cass_little_mask) &&
-		    cpumask_intersects(&little_only, cpu_active_mask) &&
-		    p_util * 100 < arch_scale_cpu_capacity(cpumask_first(&little_only)) * pct)
-			cand_mask = &little_only;
-	}
+	/* Light work stays on the little CPUs while one of them has room */
+	if (!rt && cass_light(p, p_util) &&
+	    cpumask_and(&little_only, p->cpus_ptr, &cass_little_mask) &&
+	    cass_room(&little_only, p, p_util))
+		cand_mask = &little_only;
+	else if (cass_skip_prime(p, p_util, cand_mask, &no_prime))
+		cand_mask = &no_prime;
 
 	/* The foreground app takes the faster idle CPU, unless its task is light */
 	if (rt)
@@ -598,6 +676,31 @@ static void cass_select_task_rq_rt(void *unused, struct task_struct *p,
 
 	sync = (wake_flags & WF_SYNC) && !(current->flags & PF_EXITING);
 	*new_cpu = cass_best_cpu(p, prev_cpu, sync, 0, true);
+}
+
+/*
+ * The load balancer leaves light work on the little CPUs while they have room,
+ * and pulls to the prime CPU only work that needs it.
+ */
+static void cass_can_migrate_task(void *unused, struct task_struct *p, int dst_cpu,
+				  int *can_migrate)
+{
+	struct cpumask mask;
+	unsigned long util;
+
+	if (!*can_migrate || !READ_ONCE(enable) || rt_task(p) ||
+	    cpumask_test_cpu(dst_cpu, &cass_little_mask))
+		return;
+
+	util = cass_task_util(p);
+	if (cpumask_test_cpu(task_cpu(p), &cass_little_mask) && cass_light(p, util) &&
+	    cpumask_and(&mask, p->cpus_ptr, &cass_little_mask) && cass_room(&mask, p, 0)) {
+		*can_migrate = 0;
+		return;
+	}
+
+	if (dst_cpu == READ_ONCE(cass_prime) && cass_skip_prime(p, util, p->cpus_ptr, &mask))
+		*can_migrate = 0;
 }
 
 /* PELT forgets the work of ended tasks, so a cluster's busy share keeps a floor under the clock */
@@ -781,8 +884,11 @@ static void cass_panel_find(struct work_struct *work)
 	}
 	if (big_cpu >= 0)
 		cass_add_cap(&cass_big_qos, &cass_big_qos_on, big_cpu);
-	if (prime_cpu >= 0 && max_cap != min_cap)
+	if (prime_cpu >= 0 && max_cap != min_cap) {
 		cass_add_cap(&cass_prime_qos, &cass_prime_qos_on, prime_cpu);
+		if (prime_cpu > 0 && arch_scale_cpu_capacity(prime_cpu - 1) < max_cap)
+			WRITE_ONCE(cass_prime, prime_cpu);
+	}
 
 	cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
 					       PANEL_EVENT_NOTIFIER_CLIENT_SCHED,
@@ -808,6 +914,10 @@ static int __init sched_cass_init(void)
 		return ret;
 
 	ret = register_trace_android_rvh_select_task_rq_rt(cass_select_task_rq_rt, NULL);
+	if (ret)
+		return ret;
+
+	ret = register_trace_android_rvh_can_migrate_task(cass_can_migrate_task, NULL);
 	if (ret)
 		return ret;
 
