@@ -626,6 +626,16 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 	return best->cpu;
 }
 
+static bool cass_fork_little(struct task_struct *p)
+{
+	unsigned long util = cass_task_util(p);
+	struct cpumask little_only;
+
+	return cass_light(p, util) &&
+	       cpumask_and(&little_only, p->cpus_ptr, &cass_little_mask) &&
+	       cass_room(&little_only, p, util);
+}
+
 static void cass_select_task_rq_fair(void *unused, struct task_struct *p,
 				     int prev_cpu, int sd_flag, int wake_flags,
 				     int *new_cpu)
@@ -652,8 +662,12 @@ static void cass_select_task_rq_fair(void *unused, struct task_struct *p,
 	    !uclamp_eff_value(p, UCLAMP_MIN) && !cass_foreground(p))
 		return;
 
-	/* A fork inside a stream of work is placed the kernel's way */
-	if ((sd_flag & SD_BALANCE_FORK) && cass_sustained())
+	/*
+	 * A fork inside a stream of work is placed the kernel's way, which
+	 * spreads it to the idlest cluster. A light child stays with CASS
+	 * while a little CPU has room, so shell polls don't wake a big core.
+	 */
+	if ((sd_flag & SD_BALANCE_FORK) && cass_sustained() && !cass_fork_little(p))
 		return;
 
 	sync = (wake_flags & WF_SYNC) && !(current->flags & PF_EXITING);
