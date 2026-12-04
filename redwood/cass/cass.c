@@ -93,6 +93,11 @@ module_param(little_spill_pct, uint, 0644);
 MODULE_PARM_DESC(little_spill_pct,
 		 "Light work leaves the little CPUs only once none is idle or below this % busy");
 
+static bool rt_little = true;
+module_param(rt_little, bool, 0644);
+MODULE_PARM_DESC(rt_little,
+		 "When the RT class pushes a task away, take a little CPU from its targets, else not the prime");
+
 static bool prime_last = true;
 module_param(prime_last, bool, 0644);
 MODULE_PARM_DESC(prime_last,
@@ -674,6 +679,52 @@ static void cass_select_task_rq_fair(void *unused, struct task_struct *p,
 	*new_cpu = cass_best_cpu(p, prev_cpu, sync, cass_task_util(p), false);
 }
 
+/*
+ * The RT class pushes a task off a CPU running higher priority RT work to the
+ * lowest priority CPU it finds, by default the first or the task's own one in
+ * the mask, which is often a big core. Take a little CPU from those targets:
+ * the task's own, an idle one, or one running only background work, and the
+ * prime only when nothing else is in the mask.
+ */
+static void cass_find_lowest_rq(void *unused, struct task_struct *sched_ctx,
+				struct task_struct *exec_ctx, struct cpumask *lowest_mask,
+				int ret, int *lowest_cpu)
+{
+	int prime = READ_ONCE(cass_prime), this_cpu = task_cpu(exec_ctx);
+	int cpu, pick = -1, other = -1;
+
+	if (!ret || !lowest_mask || !READ_ONCE(rt_little) || !READ_ONCE(rt_mode) ||
+	    cpumask_empty(&cass_little_mask) ||
+	    uclamp_eff_value(exec_ctx, UCLAMP_MIN) >
+	    arch_scale_cpu_capacity(cpumask_first(&cass_little_mask)))
+		return;
+
+	if (cpumask_test_cpu(this_cpu, lowest_mask) &&
+	    cpumask_test_cpu(this_cpu, &cass_little_mask)) {
+		*lowest_cpu = this_cpu;
+		return;
+	}
+
+	for_each_cpu_and(cpu, lowest_mask, cpu_active_mask) {
+		if (cpumask_test_cpu(cpu, &cass_little_mask)) {
+			if (available_idle_cpu(cpu)) {
+				*lowest_cpu = cpu;
+				return;
+			}
+			/* A busy little CPU only when it runs background work, never the app's threads */
+			if (pick < 0 && cass_rt_bg_cpu(cpu))
+				pick = cpu;
+		} else if (cpu != prime && other < 0) {
+			other = cpu;
+		}
+	}
+
+	if (pick >= 0)
+		*lowest_cpu = pick;
+	else if (READ_ONCE(prime_last) && other >= 0 && cpumask_test_cpu(prime, lowest_mask))
+		*lowest_cpu = other;
+}
+
 static void cass_select_task_rq_rt(void *unused, struct task_struct *p,
 				   int prev_cpu, int sd_flag, int wake_flags,
 				   int *new_cpu)
@@ -756,13 +807,30 @@ static void cass_post_init_entity_util_avg(void *unused, struct sched_entity *se
 {
 	int max = READ_ONCE(newborn_util_max);
 
-	if (max < 0 || !entity_is_task(se) || se->avg.util_avg <= max ||
-	    cass_sustained())
+	if (max < 0 || !entity_is_task(se) || se->avg.util_avg <= max)
 		return;
 
 	/* During a launch the app on screen starts its threads as usual */
 	if (cass_launch_boost() && task_group(task_of(se))->latency_sensitive)
 		return;
+
+	/*
+	 * Inside a stream of work the child keeps the kernel's estimate, but
+	 * no more than counts as light for the little CPUs: the estimate is
+	 * a share of its CPU's load, not its own, and above the light line a
+	 * short-lived helper like cat was pulled to a big core at once.
+	 */
+	if (cass_sustained()) {
+		unsigned int pct = READ_ONCE(active_fg_pct);
+		unsigned long light;
+
+		if (!READ_ONCE(active_little) || !pct || cpumask_empty(&cass_little_mask))
+			return;
+		light = arch_scale_cpu_capacity(cpumask_first(&cass_little_mask)) * pct / 100;
+		if (!light || se->avg.util_avg < light)
+			return;
+		max = light - 1;
+	}
 
 	se->avg.util_avg = max;
 	se->avg.runnable_avg = max;
@@ -928,6 +996,10 @@ static int __init sched_cass_init(void)
 		return ret;
 
 	ret = register_trace_android_rvh_select_task_rq_rt(cass_select_task_rq_rt, NULL);
+	if (ret)
+		return ret;
+
+	ret = register_trace_android_rvh_find_lowest_rq(cass_find_lowest_rq, NULL);
 	if (ret)
 		return ret;
 
