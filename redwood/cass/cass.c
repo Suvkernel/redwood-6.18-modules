@@ -457,11 +457,13 @@ static inline bool cass_fg_light(unsigned long p_util, unsigned long uc_min)
  */
 static bool cass_light(struct task_struct *p, unsigned long p_util)
 {
-	unsigned long little = arch_scale_cpu_capacity(cpumask_first(&cass_little_mask));
+	unsigned long little;
 	unsigned int pct = 0;
 
+	/* cpumask_first() of an empty mask is nr_cpu_ids, which has no capacity to read */
 	if (cpumask_empty(&cass_little_mask) || uclamp_eff_value(p, UCLAMP_MIN))
 		return false;
+	little = arch_scale_cpu_capacity(cpumask_first(&cass_little_mask));
 
 	if (READ_ONCE(cass_screen_off)) {
 		if (READ_ONCE(screen_off_little))
@@ -957,20 +959,15 @@ static void cass_panel_find(struct work_struct *work)
 	}
 	for_each_possible_cpu(cpu) {
 		cap = arch_scale_cpu_capacity(cpu);
-		if (cap == min_cap)
-			cpumask_set_cpu(cpu, &cass_little_mask);
-		else if (cap == max_cap && prime_cpu < 0)
+		if (cap == max_cap && prime_cpu < 0)
 			prime_cpu = cpu;
-		else if (cap != max_cap && big_cpu < 0)
+		else if (cap != max_cap && cap != min_cap && big_cpu < 0)
 			big_cpu = cpu;
 	}
 	if (big_cpu >= 0)
 		cass_add_cap(&cass_big_qos, &cass_big_qos_on, big_cpu);
-	if (prime_cpu >= 0 && max_cap != min_cap) {
+	if (prime_cpu >= 0 && max_cap != min_cap)
 		cass_add_cap(&cass_prime_qos, &cass_prime_qos_on, prime_cpu);
-		if (prime_cpu > 0 && arch_scale_cpu_capacity(prime_cpu - 1) < max_cap)
-			WRITE_ONCE(cass_prime, prime_cpu);
-	}
 
 	cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
 					       PANEL_EVENT_NOTIFIER_CLIENT_SCHED,
@@ -984,9 +981,40 @@ static void cass_panel_find(struct work_struct *work)
 		cpumask_pr_args(&cass_little_mask));
 }
 
+/*
+ * The little and prime CPUs, set before any hook is registered: until then
+ * the little mask is empty, and a wakeup that read a capacity from it would
+ * read past the CPUs.
+ */
+static void __init cass_cpus_init(void)
+{
+	unsigned long cap, min_cap = ULONG_MAX, max_cap = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		cap = arch_scale_cpu_capacity(cpu);
+		min_cap = min(min_cap, cap);
+		max_cap = max(max_cap, cap);
+	}
+	if (min_cap == max_cap)
+		return;
+
+	for_each_possible_cpu(cpu)
+		if (arch_scale_cpu_capacity(cpu) == min_cap)
+			cpumask_set_cpu(cpu, &cass_little_mask);
+
+	/* The prime is the single fastest CPU, the last one */
+	cpu = nr_cpu_ids - 1;
+	if (cpu > 0 && arch_scale_cpu_capacity(cpu) == max_cap &&
+	    arch_scale_cpu_capacity(cpu - 1) < max_cap)
+		cass_prime = cpu;
+}
+
 static int __init sched_cass_init(void)
 {
 	int ret;
+
+	cass_cpus_init();
 
 	if (!register_sysctl("kernel", cass_sched_boost_table))
 		pr_warn("sched_cass: no /proc/sys/kernel/sched_boost\n");
