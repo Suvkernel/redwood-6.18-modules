@@ -99,7 +99,12 @@ static int msm_pcm_hostless_prepare(struct snd_soc_component *component,
 
 	runtime = substream->runtime;
 	runtime->stop_threshold = runtime->boundary;
-	cpu_latency_qos_remove_request(&substream->latency_pm_qos_req);
+	/*
+	 * The PCM core adds this request in hw_params only when the period
+	 * time is known, and prepare can run more than once per hw_params.
+	 */
+	if (cpu_latency_qos_request_active(&substream->latency_pm_qos_req))
+		cpu_latency_qos_remove_request(&substream->latency_pm_qos_req);
 	return 0;
 }
 
