@@ -73,6 +73,16 @@ module_param(screen_off_fit_pct, uint, 0644);
 MODULE_PARM_DESC(screen_off_fit_pct,
 		 "With the screen off, a task lighter than this % of a little CPU counts as light");
 
+static bool active_little = true;
+module_param(active_little, bool, 0644);
+MODULE_PARM_DESC(active_little,
+		 "With the screen on, light unboosted work outside the foreground app stays on the little CPUs");
+
+static unsigned int active_fit_pct = 50;
+module_param(active_fit_pct, uint, 0644);
+MODULE_PARM_DESC(active_fit_pct,
+		 "With the screen on, a task outside the foreground app lighter than this % of a little CPU counts as light");
+
 static unsigned int screen_off_big_khz = 1228800;
 module_param(screen_off_big_khz, uint, 0644);
 MODULE_PARM_DESC(screen_off_big_khz, "Big cluster clock cap with the screen off in kHz, 0 off");
@@ -433,13 +443,26 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 
 	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
 
-	/* With the screen off, light unboosted work stays on the little CPUs */
-	if (!rt && !uc_min && READ_ONCE(cass_screen_off) && READ_ONCE(screen_off_little) &&
-	    cpumask_and(&little_only, p->cpus_ptr, &cass_little_mask) &&
-	    cpumask_intersects(&little_only, cpu_active_mask) &&
-	    p_util * 100 < arch_scale_cpu_capacity(cpumask_first(&little_only)) *
-			   READ_ONCE(screen_off_fit_pct))
-		cand_mask = &little_only;
+	/*
+	 * Light unboosted work stays on the little CPUs: everything with the
+	 * screen off, and work outside the foreground app with the screen on,
+	 * so services, binder threads and kworkers don't wake the big cores.
+	 */
+	if (!rt && !uc_min) {
+		unsigned int pct = 0;
+
+		if (READ_ONCE(cass_screen_off)) {
+			if (READ_ONCE(screen_off_little))
+				pct = READ_ONCE(screen_off_fit_pct);
+		} else if (READ_ONCE(active_little) && !task_group(p)->latency_sensitive) {
+			pct = READ_ONCE(active_fit_pct);
+		}
+
+		if (pct && cpumask_and(&little_only, p->cpus_ptr, &cass_little_mask) &&
+		    cpumask_intersects(&little_only, cpu_active_mask) &&
+		    p_util * 100 < arch_scale_cpu_capacity(cpumask_first(&little_only)) * pct)
+			cand_mask = &little_only;
+	}
 
 	/* The foreground app takes the faster idle CPU, unless its task is light */
 	if (rt)
