@@ -1526,7 +1526,8 @@ static int awinic_i2c_probe(struct i2c_client *i2c)
 
 
 
-		awinic->aw86927->work_queue = create_singlethread_workqueue("aw86927_vibrator_work_queue");
+		awinic->aw86927->work_queue = alloc_ordered_workqueue("aw86927_vibrator_work_queue",
+								       WQ_HIGHPRI | WQ_MEM_RECLAIM);
 
 		if (!awinic->aw86927->work_queue) {
 

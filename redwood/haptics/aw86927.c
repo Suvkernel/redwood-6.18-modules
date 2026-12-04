@@ -4245,6 +4245,7 @@ static void aw86927_vibrator_work_routine(struct work_struct *work)
 {
 	struct aw86927 *aw86927 = container_of(work, struct aw86927,
 					       vibrator_work);
+	bool play;
 
 	aw_dbg("%s enter\n", __func__);
 	aw_info("%s: effect_id = %d state=%d activate_mode = %d duration = %d\n",
@@ -4252,9 +4253,19 @@ static void aw86927_vibrator_work_routine(struct work_struct *work)
 		aw86927->effect_id, aw86927->state, aw86927->activate_mode,
 		aw86927->duration);
 	mutex_lock(&aw86927->lock);
+	/*
+	 * A RAM effect is a short one-shot waveform that ends by itself. The
+	 * HAL sends the stop as soon as the effect's play time has passed,
+	 * and when this work runs late the stop has already cleared state:
+	 * the effect would then never play. Play it anyway.
+	 */
+	play = aw86927->state;
+	if (xchg(&aw86927->ram_play_pending, false) &&
+	    aw86927->activate_mode == AW86927_ACTIVATE_RAM_MODE)
+		play = true;
 	aw86927_haptic_upload_lra(aw86927, AW86927_F0_CALI);
 	aw86927_haptic_stop(aw86927);
-	if (aw86927->state) {
+	if (play) {
 		if (aw86927->activate_mode ==
 		    AW86927_ACTIVATE_RAM_MODE) {
 			aw86927_haptic_ram_vbat_comp(aw86927, false);
@@ -4590,6 +4601,8 @@ int aw86927_haptics_playback(struct input_dev *dev, int effect_id,
 	} else if (aw86927->effect_type == FF_PERIODIC &&
 		aw86927->activate_mode == AW86927_ACTIVATE_RAM_MODE) {
 		aw_dbg("%s: enter  ram_mode\n", __func__);
+		if (val > 0)
+			WRITE_ONCE(aw86927->ram_play_pending, true);
 		queue_work(aw86927->work_queue, &aw86927->vibrator_work);
 	} else if ((aw86927->effect_type == FF_PERIODIC) &&
 		aw86927->activate_mode == AW86927_ACTIVATE_RTP_MODE) {

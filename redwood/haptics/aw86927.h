@@ -183,6 +183,7 @@ struct aw86927 {
 	unsigned char wk_lock_flag;
 
 	int state;
+	bool ram_play_pending;
 	int duration;
 	int amplitude;
 	int index;
