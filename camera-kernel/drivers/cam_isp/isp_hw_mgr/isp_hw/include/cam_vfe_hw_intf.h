@@ -330,6 +330,8 @@ struct cam_vfe_bus_irq_evt_payload {
 	uint32_t                    ccif_violation_status;
 	uint32_t                    overflow_status;
 	uint32_t                    image_size_violation_status;
+	uint32_t                    comp_error_status;
+	uint32_t                    comp_overwrite_error_status;
 	uint32_t                    evt_id;
 	uint32_t                    irq_reg_val[CAM_IFE_BUS_IRQ_REGISTERS_MAX];
 	struct cam_isp_timestamp    ts;

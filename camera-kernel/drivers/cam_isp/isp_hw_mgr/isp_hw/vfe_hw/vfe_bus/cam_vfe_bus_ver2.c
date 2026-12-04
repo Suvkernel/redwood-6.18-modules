@@ -1513,9 +1513,6 @@ static int cam_vfe_bus_start_wm(
 			return -EINVAL;
 		}
 	}
-	/* enabling Wm configuratons are taken care in update_wm().
-	 * i.e enable wm only if io buffers are allocated
-	 */
 
 	CAM_DBG(CAM_ISP, "WM res %d width = %d, height = %d", rsrc_data->index,
 		rsrc_data->width, rsrc_data->height);
@@ -1526,6 +1523,10 @@ static int cam_vfe_bus_start_wm(
 	CAM_DBG(CAM_ISP, "enable WM res %d offset 0x%x val 0x%x",
 		rsrc_data->index, (uint32_t) rsrc_data->hw_regs->cfg,
 		rsrc_data->en_cfg);
+
+	/* enable wm at start */
+	cam_io_w_mb(rsrc_data->en_cfg,
+			common_data->mem_base + rsrc_data->hw_regs->cfg);
 
 	wm_res->res_state = CAM_ISP_RESOURCE_STATE_STREAMING;
 
@@ -1781,6 +1782,13 @@ static int cam_vfe_bus_err_bottom_half(void *handler_priv,
 
 	cam_vfe_print_violations("Error", error_list,
 		error_list_size, status, bus_priv);
+
+	if (evt_payload->comp_error_status)
+		CAM_ERR(CAM_ISP, "comp_error_status = 0x%x",
+			evt_payload->comp_error_status);
+	if (evt_payload->comp_overwrite_error_status)
+		CAM_ERR(CAM_ISP, "comp_overwrite_error_status = 0x%x",
+			evt_payload->comp_overwrite_error_status);
 
 	cam_vfe_bus_put_evt_payload(common_data, &evt_payload);
 
@@ -2072,7 +2080,7 @@ static int cam_vfe_bus_release_comp_grp(
 			CAM_VFE_BUS_VER2_COMP_GRP_0 &&
 			in_rsrc_data->comp_grp_type <=
 			CAM_VFE_BUS_VER2_COMP_GRP_5)
-			list_add_tail(&comp_grp->list,
+			list_add(&comp_grp->list,
 				&ver2_bus_priv->free_comp_grp);
 	}
 
@@ -2306,6 +2314,7 @@ static int cam_vfe_bus_init_comp_grp(uint32_t index,
 	comp_grp->res_state = CAM_ISP_RESOURCE_STATE_AVAILABLE;
 	INIT_LIST_HEAD(&comp_grp->list);
 
+	rsrc_data->acquire_dev_cnt = 0;
 	rsrc_data->comp_grp_type   = index;
 	rsrc_data->common_data     = &ver2_bus_priv->common_data;
 	rsrc_data->hw_regs         = &ver2_hw_info->comp_grp_reg[index];
@@ -2930,6 +2939,12 @@ static int cam_vfe_bus_error_irq_top_half(uint32_t evt_id,
 	evt_payload->debug_status_0 = cam_io_r_mb(
 		bus_priv->common_data.mem_base +
 		bus_priv->common_data.common_reg->debug_status_0);
+	evt_payload->comp_error_status = cam_io_r_mb(
+		bus_priv->common_data.mem_base +
+		bus_priv->common_data.common_reg->comp_error_status);
+	evt_payload->comp_overwrite_error_status = cam_io_r_mb(
+		bus_priv->common_data.mem_base +
+		bus_priv->common_data.common_reg->comp_ovrwr_status);
 
 	th_payload->evt_payload_priv = evt_payload;
 
