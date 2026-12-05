@@ -132,7 +132,7 @@ static int aw86927_i2c_write_bits(struct aw86927 *aw86927,
 
 	aw86927_i2c_read(aw86927, reg_addr, &reg_val);
 	reg_val &= mask;
-	reg_val |= reg_data;
+	reg_val |= (reg_data & (~mask));
 	aw86927_i2c_write(aw86927, reg_addr, reg_val);
 
 	return 0;
@@ -317,7 +317,6 @@ static int aw86927_haptic_read_lra_f0(struct aw86927 *aw86927)
 		aw_err("%s didn't get lra f0 because f0_reg value is 0!\n",
 			__func__);
 		aw86927->f0_cali_status = false;
-		aw86927->f0 = 0;
 		return ret;
 	}
 	aw86927->f0_cali_status = true;
@@ -593,14 +592,36 @@ static void aw86927_haptic_trig3_param_config(struct aw86927 *aw86927)
 int aw86927_check_qualify(struct aw86927 *aw86927)
 {
 	int ret = -1;
-	unsigned char reg_val = 0;
+	unsigned char reg_val[3] = {0};
 
-	ret = aw86927_i2c_read(aw86927, AW86927_REG_EFCFG6, &reg_val);
+	ret = aw86927_i2c_read(aw86927, AW86927_REG_EFCFG6, &reg_val[0]);
 	if (ret < 0)
 		return ret;
-	if (!(reg_val & AW86927_BIT_EFCFG6_MASK)) {
+	if (!(reg_val[0] & AW86927_BIT_EFCFG6_MASK)) {
 		aw_err("unqualified chip!");
 		return -ERANGE;
+	}
+	/* reload the efuse trim when it reads back out of range */
+	aw86927_i2c_read(aw86927, AW86927_REG_EFCFG7, &reg_val[1]);
+	aw86927_i2c_read(aw86927, AW86927_REG_EFCFG8, &reg_val[2]);
+	if ((reg_val[1] & (~AW86927_BIT_EFCFG7_RESERVED_MASK)) ||
+	    (reg_val[2] & (~AW86927_BIT_EFCFG8_EF_TRM_BST_IPEAK_MASK))) {
+		aw86927_i2c_write(aw86927, AW86927_REG_SYSCTRL3, 0x16);
+		aw86927_i2c_write(aw86927, AW86927_REG_TMCFG,
+				  AW86927_BIT_TMCFG_TM_UNLOCK);
+		aw86927_i2c_write(aw86927, AW86927_REG_EFCFG1,
+				  AW86927_BIT_EFCFG1_INIT_VAL);
+		usleep_range(2500, 3000);
+		aw86927_i2c_write(aw86927, AW86927_REG_TMCFG,
+				  AW86927_BIT_TMCFG_TM_LOCK);
+		aw86927_i2c_write(aw86927, AW86927_REG_SYSCTRL3, 0x12);
+		aw86927_i2c_read(aw86927, AW86927_REG_EFCFG7, &reg_val[1]);
+		aw86927_i2c_read(aw86927, AW86927_REG_EFCFG8, &reg_val[2]);
+		if ((reg_val[1] & (~AW86927_BIT_EFCFG7_RESERVED_MASK)) ||
+		    (reg_val[2] & (~AW86927_BIT_EFCFG8_EF_TRM_BST_IPEAK_MASK))) {
+			aw_err("efuse trim out of range!");
+			return -ERANGE;
+		}
 	}
 	return 0;
 }
@@ -938,11 +959,19 @@ static int aw86927_haptic_cont_get_f0(struct aw86927 *aw86927)
 	int ret = 0;
 	unsigned char reg_val = 0;
 	unsigned char brk_en_default = 0;
+	unsigned char d2s_gain_default = 0;
 
 	aw_info("%s enter\n", __func__);
 	aw86927->f0 = aw86927->info.f0_pre;
 	/* enter standby mode */
 	aw86927_haptic_stop(aw86927);
+	/* config max d2s_gain */
+	aw86927_i2c_read(aw86927, AW86927_REG_DETCFG2, &reg_val);
+	d2s_gain_default = reg_val & AW86927_BIT_DETCFG2_D2S_GAIN;
+	aw86927_i2c_write_bits(aw86927, AW86927_REG_DETCFG2,
+			       AW86927_BIT_DETCFG2_D2S_GAIN_MASK,
+			       AW86927_BIT_DETCFG2_D2S_GAIN_40);
+	aw86927_haptic_vbat_mode_config(aw86927, AW86927_VBAT_HW_ADJUST_MODE);
 	/* f0 calibrate work mode */
 	aw86927_haptic_play_mode(aw86927, AW86927_CONT_MODE);
 	/* enable f0 detect */
@@ -955,7 +984,6 @@ static int aw86927_haptic_cont_get_f0(struct aw86927 *aw86927)
 	aw86927_i2c_read(aw86927, AW86927_REG_PLAYCFG3, &reg_val);
 	brk_en_default = 0x04 & reg_val;
 	aw86927_haptic_auto_break_mode(aw86927, true);
-	aw86927_haptic_vbat_mode_config(aw86927, AW86927_VBAT_HW_ADJUST_MODE);
 	/* f0 driver level */
 	aw86927_i2c_write_bits(aw86927, AW86927_REG_CONTCFG6,
 			       AW86927_BIT_CONTCFG6_DRV1_LVL_MASK,
@@ -978,23 +1006,26 @@ static int aw86927_haptic_cont_get_f0(struct aw86927 *aw86927)
 				  info.cont_track_margin);
 	}
 	/* DRV_WIDTH */
-	/*aw86927_i2c_write(aw86927, AW86927_REG_CONTCFG3,
-	*		aw86927->info.cont_drv_width);
-	*/
+	aw86927_i2c_write(aw86927, AW86927_REG_CONTCFG3,
+			  aw86927->info.cont_drv_width);
 
 	/* cont play go */
 	aw86927_haptic_play_go(aw86927);
+	usleep_range(20000, 20500);
 	/* 300ms */
 	ret = aw86927_haptic_wait_enter_standby(aw86927, 1000);
 	if (!ret) {
 		aw86927_haptic_read_lra_f0(aw86927);
 		aw86927_haptic_read_cont_f0(aw86927);
 	} else {
-		aw86927->f0 = 0;
 		aw_err("%s enter standby mode failed, stop reading f0!\n",
 			__func__);
 	}
 	aw86927_haptic_vbat_mode_config(aw86927, AW86927_VBAT_SW_ADJUST_MODE);
+	/* restore d2s_gain config */
+	aw86927_i2c_write_bits(aw86927, AW86927_REG_DETCFG2,
+			       AW86927_BIT_DETCFG2_D2S_GAIN_MASK,
+			       d2s_gain_default);
 	/* restore default config */
 	aw86927_haptic_f0_detect(aw86927, false);
 	/* recover auto break config */
@@ -1023,13 +1054,15 @@ static void aw86927_haptic_upload_lra(struct aw86927 *aw86927,
 		aw_info("%s write f0_calib_data to trim_lra = 0x%02X\n",
 			__func__, aw86927->f0_calib_data);
 		aw86927_i2c_write(aw86927, AW86927_REG_ANACFG20,
-				       (char)aw86927->f0_calib_data);
+				  (char)aw86927->f0_calib_data &
+				  AW86927_BIT_ANACFG20_TRIM_LRA);
 		break;
 	case AW86927_OSC_CALI:
 		aw_info("%s write lra_calib_data to trim_lra = 0x%02X\n",
 			__func__, aw86927->lra_calib_data);
 		aw86927_i2c_write(aw86927, AW86927_REG_ANACFG20,
-				       (char)aw86927->lra_calib_data);
+				  (char)aw86927->lra_calib_data &
+				  AW86927_BIT_ANACFG20_TRIM_LRA);
 		break;
 	default:
 		break;
@@ -1262,6 +1295,13 @@ static void aw86927_haptic_misc_para_init(struct aw86927 *aw86927)
 	/* Unlock register */
 	aw86927_i2c_write(aw86927, AW86927_REG_TMCFG,
 			  AW86927_BIT_TMCFG_TM_UNLOCK);
+
+	aw86927_i2c_write_bits(aw86927, AW86927_REG_DETCFG1,
+			       AW86927_BIT_DETCFG1_VBAT_REF_MASK,
+			       AW86927_BIT_DETCFG1_VBAT_REF_4P2V);
+
+	aw86927_i2c_write(aw86927, AW86927_REG_ANACFG11,
+			  AW86927_BIT_ANACFG11_INIT_VAL);
 
 	aw86927_i2c_write(aw86927, AW86927_REG_SYSCTRL5,
 			  AW86927_BIR_SYSCTRL5_INIT_VAL);

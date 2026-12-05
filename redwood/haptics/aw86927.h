@@ -356,11 +356,15 @@ struct aw86927_container {
 #define AW86927_REG_IDH			(0x57)
 #define AW86927_REG_IDL			(0x58)
 #define AW86927_REG_TMCFG		(0x5B)
+#define AW86927_REG_EFCFG1		(0x5C)
 #define AW86927_REG_EFCFG6		(0x61)
+#define AW86927_REG_EFCFG7		(0x62)
+#define AW86927_REG_EFCFG8		(0x63)
 #define AW86927_REG_TESTR		(0x65)
 #define AW86927_REG_ANACFG1		(0x66)
 #define AW86927_REG_ANACFG2		(0x67)
 #define AW86927_REG_ANACFG7		(0x6C)
+#define AW86927_REG_ANACFG11		(0x70)
 #define AW86927_REG_ANACFG12		(0x71)
 #define AW86927_REG_ANACFG13		(0x72)
 #define AW86927_REG_ANACFG15		(0x74)
@@ -738,6 +742,7 @@ struct aw86927_container {
 
 /* DETCFG1: reg 0x4D RW */
 #define AW86927_BIT_DETCFG1_VBAT_REF_MASK		(~(7<<4))
+#define AW86927_BIT_DETCFG1_VBAT_REF_4P2V		(3<<4)
 #define AW86927_BIT_DETCFG1_ADC_FS_MASK			(~(3<<2))
 #define AW86927_BIT_DETCFG1_ADC_FS_192KHZ		(0<<2)
 #define AW86927_BIT_DETCFG1_ADC_FS_96KHZ		(1<<2)
@@ -762,6 +767,7 @@ struct aw86927_container {
 #define AW86927_BIT_DETCFG2_DET_SEQ0_VOUT		(5<<3)
 #define AW86927_BIT_DETCFG2_DET_SEQ0_FTS		(6<<3)
 #define AW86927_BIT_DETCFG2_D2S_GAIN_MASK		(~(7<<0))
+#define AW86927_BIT_DETCFG2_D2S_GAIN			(7<<0)
 #define AW86927_BIT_DETCFG2_D2S_GAIN_1			(0<<0)
 #define AW86927_BIT_DETCFG2_D2S_GAIN_2			(1<<0)
 #define AW86927_BIT_DETCFG2_D2S_GAIN_4			(2<<0)
@@ -781,6 +787,18 @@ struct aw86927_container {
 
 /* EFCFG6: reg 0x61 */
 #define AW86927_BIT_EFCFG6_MASK				(0x80)
+
+/* EFCFG1: reg 0x5C RW */
+#define AW86927_BIT_EFCFG1_INIT_VAL			(0x09)
+
+/* EFCFG7: reg 0x62 */
+#define AW86927_BIT_EFCFG7_RESERVED_MASK		(~(0x01<<7))
+
+/* EFCFG8: reg 0x63 */
+#define AW86927_BIT_EFCFG8_EF_TRM_BST_IPEAK_MASK	(~(0xF0<<0))
+
+/* ANACFG11: reg 0x70 RW */
+#define AW86927_BIT_ANACFG11_INIT_VAL			(0x0f)
 /* TESTR: reg 0x65 RO */
 #define AW86927_BIT_TESTR_BST_SS_FINISH			(8<<0)
 #define AW86927_BIT_TESTR_BIST_OVP2S			(4<<0)
@@ -816,6 +834,7 @@ struct aw86927_container {
 /* ANACFG20: reg 0x79 RW */
 
 #define AW86927_BIT_ANACFG20_TRIM_LRA_MASK		(~(0x3F<<0))
+#define AW86927_BIT_ANACFG20_TRIM_LRA			(0x3F<<0)
 
 /*****************************************************
  *
