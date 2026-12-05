@@ -373,11 +373,12 @@ void pmo_register_wow_default_patterns(struct wlan_objmgr_vdev *vdev)
 		}
 
 		/*
-		 * No need for configuring RA filter while APF is enabled, since
-		 * APF internally handles RA filtering.
+		 * Configure the firmware RA rate limit even with APF. APF
+		 * passes every RA whose lifetimes changed, and routers that
+		 * count the lifetimes down (an RA every ~40 s) then wake the
+		 * host for each one.
 		 */
-		if (psoc_ctx->psoc_cfg.ra_ratelimit_enable &&
-		    !pmo_intersect_apf(psoc_ctx)) {
+		if (psoc_ctx->psoc_cfg.ra_ratelimit_enable) {
 			pmo_debug("Config STA RA wow pattern vdev_id %d",
 				  vdev_id);
 			pmo_tgt_send_ra_filter_req(vdev);
