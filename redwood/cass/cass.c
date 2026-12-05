@@ -98,7 +98,7 @@ module_param(rt_little, bool, 0644);
 MODULE_PARM_DESC(rt_little,
 		 "When the RT class pushes a task away, take a little CPU from its targets, else not the prime");
 
-static bool rt_pull_big = true;
+static bool rt_pull_big;
 module_param(rt_pull_big, bool, 0644);
 MODULE_PARM_DESC(rt_pull_big,
 		 "A big or prime CPU may pull a waiting RT task off a little CPU (N = leave it to the little CPUs)");
@@ -736,7 +736,8 @@ static void cass_find_lowest_rq(void *unused, struct task_struct *sched_ctx,
  * A big CPU about to run something of lower priority pulls a waiting RT task
  * from an overloaded CPU. With rt_pull_big off, it leaves RT tasks waiting on
  * little CPUs to them, so surfaceflinger and the composer don't wake the big
- * cluster; RT work overloading a big CPU is still pulled.
+ * cluster; RT work overloading a big CPU is still pulled. Off by default: a
+ * Settings scroll drew 70-160 mA less with the same jank and frame times.
  */
 static void cass_balance_rt(void *unused, struct rq *rq, struct task_struct *p, int *done)
 {
