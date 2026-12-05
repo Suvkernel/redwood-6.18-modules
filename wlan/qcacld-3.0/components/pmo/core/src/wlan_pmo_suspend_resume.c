@@ -1971,6 +1971,18 @@ QDF_STATUS pmo_core_config_modulated_dtim(struct wlan_objmgr_vdev *vdev,
 	vdev_ctx = pmo_vdev_get_priv(vdev);
 	psoc_ctx = vdev_ctx->pmo_psoc_ctx;
 
+	/*
+	 * Android sends 1 when the screen turns on and its screen-off cap
+	 * (2 on an IPv4+IPv6 network) when it turns off. Don't let the
+	 * screen-off value go below the gEnableModulatedDTIM the vendor
+	 * configured; the max LI clamp further down still applies.
+	 */
+	if (mod_dtim > 1 && mod_dtim < psoc_ctx->psoc_cfg.sta_mod_dtim) {
+		pmo_debug("raise modulated dtim %u to %u", mod_dtim,
+			  psoc_ctx->psoc_cfg.sta_mod_dtim);
+		mod_dtim = psoc_ctx->psoc_cfg.sta_mod_dtim;
+	}
+
 	if (psoc_ctx->caps.li_offload)
 		status = pmo_core_config_li_offload_modulated_dtim(vdev,
 								mod_dtim);
