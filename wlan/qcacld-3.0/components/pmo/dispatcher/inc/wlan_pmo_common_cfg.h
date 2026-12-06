@@ -457,11 +457,8 @@
  * gRArateLimitInterval - RA rate limit interval
  * @Min: 60
  * @Max: 3600
- * @Default: 90
+ * @Default: 60
  * This ini is used to set RA rate limit interval.
- *
- * Keep it well under the router lifetime the AP advertises (180 s is
- * common), so the default route is refreshed before it expires.
  *
  * Usage: External
  *
@@ -471,7 +468,7 @@
 	"gRArateLimitInterval", \
 	60, \
 	3600, \
-	90, \
+	60, \
 	CFG_VALUE_OR_DEFAULT, \
 	"RA rate limit interval")
 
