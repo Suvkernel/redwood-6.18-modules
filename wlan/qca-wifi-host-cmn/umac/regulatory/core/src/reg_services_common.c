@@ -1479,7 +1479,11 @@ uint8_t reg_freq_to_chan(struct wlan_objmgr_pdev *pdev,
 		(freq - chan_list[count - 1].center_freq) / 5);
 
 end:
-	reg_err_rl("invalid frequency %d", freq);
+	/* 6 GHz frequencies from scan results when the band is not enabled */
+	if (freq >= 5925 && freq <= 7125)
+		reg_debug_rl("6 GHz frequency %d not in the channel list", freq);
+	else
+		reg_err_rl("invalid frequency %d", freq);
 	return 0;
 }
 
