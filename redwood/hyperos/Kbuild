@@ -1,0 +1,5 @@
+# Interfaces the HyperOS userspace expects. Nothing loads these on AOSP ROMs:
+# they are not in modules.load, and the AnyKernel zip only adds them to the
+# boot ramdisk when the ROM it flashes over is HyperOS.
+ccflags-y += -I$(src) -Wno-unused-function
+obj-m += mi_disp.o millet.o metis.o migt.o low_lat_mem.o

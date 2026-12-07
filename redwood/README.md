@@ -64,3 +64,13 @@ Built like the display driver, against the lahaina modules_prepare output
   and prime cores; the foreground app takes the faster idle CPU. New tasks
   start with no utilization. `/sys/module/sched_cass/parameters/enable`
   turns it off at runtime.
+- `hyperos`: what the HyperOS userspace expects from Xiaomi's kernel, from
+  vinisebold's redwood-hyperos-kernel. `mi_disp` gives the `mi_display`
+  class (`brightness_clone`, `panel_info` with the panel the bootloader
+  named, `/dev/mi_display/disp_feature`) that SDM, lights and
+  DisplayFeature open; `millet` registers netlink 30 and 31 for
+  millet_monitor (`proto30=0` leaves 30 to qcacld's cesium socket);
+  `metis` and `migt` take TurboSched's VIP requests as a uclamp.min floor;
+  `low_lat_mem` pre-compacts on MiuiLowLatMemService's hints. None of them is
+  in `modules.load`: build.sh puts them in `dist/hyperos`, and the zip only
+  adds them when the ROM it flashes over is HyperOS.
