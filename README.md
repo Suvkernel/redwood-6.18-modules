@@ -4,10 +4,10 @@ The vendor and out-of-tree kernel modules for the **Redmi Note 12 Pro 5G /
 POCO X5 Pro 5G** (`redwood`, SM7325) on Linux 6.18. It covers the Qualcomm
 techpack drivers (display, GPU, audio, camera, Wi-Fi, mobile data,
 TrustZone) and redwood's own board drivers, ported to build against
-[redwood-6.18-kernel](https://github.com/suvojeet-sengupta/redwood-6.18-kernel).
+[redwood-6.18-kernel](https://github.com/Suvkernel/redwood-6.18-kernel).
 
 Together with the in-tree modules, this makes up the 311 modules the
-[prebuilt](https://github.com/suvojeet-sengupta/device_xiaomi_redwood-kernel-6.18)
+[prebuilt](https://github.com/Suvkernel/device_xiaomi_redwood-kernel-6.18)
 ships: 238 in-tree and 73 from here.
 
 ## Layout
