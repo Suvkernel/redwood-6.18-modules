@@ -107,18 +107,43 @@ int btfm_slim_enable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
 
 	BTFMSLIM_DBG("port: %d ch: %d", ch->port, ch->ch);
 
+	/*
+	 * ASoC may call .prepare again on a stream that was never shut down
+	 * (BE in STOP state).  The 5.4 driver got -EISCONN from slim_define_ch()
+	 * and treated it as success, leaving the live channel untouched.  Keep
+	 * that behaviour: re-defining/re-activating an active channel on the
+	 * bus (and leaking the previous stream) glitches the running stream.
+	 */
+	if (chan->dai.sruntime) {
+		if (chan->dai.sconfig.rate == rates &&
+		    chan->dai.sconfig.bps == btfmslim->bps) {
+			BTFMSLIM_INFO("port %d already open at %u Hz, keeping it",
+				      chan->port, rates);
+			return 0;
+		}
+		BTFMSLIM_INFO("port %d reopened with new params, closing old stream",
+			      chan->port);
+		btfm_slim_disable_ch(btfmslim, chan, rxport, nchan);
+	}
+
 	chan->dai.sruntime = slim_stream_allocate(btfmslim->slim_pgd, "BTFM_SLIM");
-	if (chan->dai.sruntime == NULL) {
+	if (IS_ERR_OR_NULL(chan->dai.sruntime)) {
 		BTFMSLIM_ERR("slim_stream_allocate failed");
+		chan->dai.sruntime = NULL;
 		return -EINVAL;
 	}
 	chan->dai.sconfig.bps = btfmslim->bps;
-	chan->dai.sconfig.direction = btfmslim->direction;
+	chan->dai.sconfig.direction = rxport ? SNDRV_PCM_STREAM_PLAYBACK :
+					       SNDRV_PCM_STREAM_CAPTURE;
 	chan->dai.sconfig.rate = rates;
 	chan->dai.sconfig.ch_count = nchan;
+	chan->dai.sconfig.port_mask = 0;
 	chan->dai.sconfig.chs = kcalloc(nchan, sizeof(unsigned int), GFP_KERNEL);
-	if (!chan->dai.sconfig.chs)
+	if (!chan->dai.sconfig.chs) {
+		slim_stream_free(chan->dai.sruntime);
+		chan->dai.sruntime = NULL;
 		return -ENOMEM;
+	}
 
 	for (i = 0; i < nchan; i++, ch++) {
 		/* Enable port through registration setting */
@@ -178,31 +203,37 @@ int btfm_slim_disable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
 	int ret = -1;
 	int i = 0;
 	int chipset_ver = 0;
-	if (!btfmslim || !ch)
+	struct btfmslim_ch *chan = ch;	/* 'ch' is advanced by the loop below */
+	uint32_t ch_rate;
+
+	if (!btfmslim || !chan)
 		return -EINVAL;
 
-	BTFMSLIM_INFO("port:%d ", ch->port);
-	if (ch->dai.sruntime == NULL) {
-		BTFMSLIM_ERR("Channel not enabled yet. returning");
-		return -EINVAL;
+	BTFMSLIM_INFO("port:%d ", chan->port);
+	if (chan->dai.sruntime == NULL) {
+		/* BE closed without a successful prepare: nothing to undo */
+		BTFMSLIM_INFO("port %d not enabled, nothing to disable", chan->port);
+		return 0;
 	}
 
-	if (rxport && (btfmslim->sample_rate == 44100 ||
-		btfmslim->sample_rate == 88200)) {
+	/* rate this stream was opened with, not the last one any DAI saved */
+	ch_rate = chan->dai.sconfig.rate;
+
+	if (rxport && (ch_rate == 44100 || ch_rate == 88200)) {
 		BTFMSLIM_INFO("disconnecting the ports, removing the channel");
 		/* disconnect the ports of the stream */
-		ret = slim_stream_unprepare_disconnect_port(ch->dai.sruntime,
+		ret = slim_stream_unprepare_disconnect_port(chan->dai.sruntime,
 				true, false);
 		if (ret != 0)
 			BTFMSLIM_ERR("slim_stream_unprepare failed %d", ret);
 	}
 
-	ret = slim_stream_disable(ch->dai.sruntime);
+	ret = slim_stream_disable(chan->dai.sruntime);
 	if (ret != 0) {
 		BTFMSLIM_ERR("slim_stream_disable failed returned val = %d", ret);
-		if ((btfmslim->sample_rate != 44100) && (btfmslim->sample_rate != 88200)) {
+		if (ch_rate != 44100 && ch_rate != 88200) {
 			/* disconnect the ports of the stream */
-			ret = slim_stream_unprepare_disconnect_port(ch->dai.sruntime,
+			ret = slim_stream_unprepare_disconnect_port(chan->dai.sruntime,
 					true, false);
 			if (ret != 0)
 				BTFMSLIM_ERR("slim_stream_unprepare failed %d", ret);
@@ -210,7 +241,7 @@ int btfm_slim_disable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
 	}
 
 	/* free the ports allocated to the stream */
-	ret = slim_stream_unprepare_disconnect_port(ch->dai.sruntime, false, true);
+	ret = slim_stream_unprepare_disconnect_port(chan->dai.sruntime, false, true);
 	if (ret != 0)
 		BTFMSLIM_ERR("slim_stream_unprepare failed returned val = %d", ret);
 
@@ -225,18 +256,15 @@ int btfm_slim_disable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
 			}
 		}
 	}
-	ch->dai.sconfig.port_mask = 0;
-	if (ch->dai.sconfig.chs != NULL) {
-		kfree(ch->dai.sconfig.chs);
-		BTFMSLIM_INFO("setting ch->dai.sconfig.chs to NULL");
-		ch->dai.sconfig.chs = NULL;
-	} else
-		BTFMSLIM_ERR("ch->dai.sconfig.chs is already NULL");
+	chan->dai.sconfig.port_mask = 0;
+	kfree(chan->dai.sconfig.chs);
+	chan->dai.sconfig.chs = NULL;
 
 	if (btfm_num_ports_open > 0)
 		btfm_num_ports_open--;
 
-	ch->dai.sruntime = NULL;
+	slim_stream_free(chan->dai.sruntime);
+	chan->dai.sruntime = NULL;
 
 	BTFMSLIM_INFO("btfm_num_ports_open: %d", btfm_num_ports_open);
 
@@ -507,6 +535,17 @@ int btfm_slim_hw_deinit(struct btfmslim *btfmslim)
 		return 0;
 	}
 	mutex_lock(&btfmslim->io_lock);
+	/*
+	 * RX and TX DAIs share one device.  Dropping 'enabled' while the other
+	 * direction still streams makes the next startup redo the whole
+	 * enumeration (EA overwrite, 2x ADDR_QUERY, IFD reads) under a live call.
+	 */
+	if (btfm_num_ports_open > 0) {
+		BTFMSLIM_INFO("%d port(s) still open, keeping hw enabled",
+			      btfm_num_ports_open);
+		mutex_unlock(&btfmslim->io_lock);
+		return 0;
+	}
 	btfmslim->enabled = 0;
 	mutex_unlock(&btfmslim->io_lock);
 	return ret;
