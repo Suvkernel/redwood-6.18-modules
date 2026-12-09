@@ -104,6 +104,199 @@ static void _sde_cp_mark_active_dirty_internal(struct sde_crtc *crtc);
 static void _sde_cp_check_aiqe_properties(struct drm_crtc *crtc, struct sde_cp_node *prop_node);
 static void _sde_cp_feature_set_state(struct drm_crtc *crtc, struct sde_cp_node *prop_node);
 
+/*
+ * DC-like dimming.
+ *
+ * AMOLED panels dim their lowest brightness levels with PWM, which
+ * flickers. With dc_dimming on, a backlight request below
+ * dc_dimming_threshold keeps the panel at the threshold level and the
+ * picture itself is dimmed by the same ratio through the DSPP PCC.
+ * The panel then never enters its PWM range.
+ */
+#define DC_DIM_ALPHA_ONE	(1 << 15)	/* 1.0 in PCC Q15 */
+#define DC_DIM_RATIO_SHIFT	10		/* backlight ratio in Q10 */
+#define DC_DIM_LUT_STEPS	32
+/* Default threshold: about 20% of the 2047 normal (non-HBM) maximum */
+#define DC_DIM_DEFAULT_THRESHOLD	410
+#define PCC_COEFF_SIGN_BIT	17		/* PCC coefficients are 18 bit */
+#define PCC_COEFF_BITS_MASK	0x3FFFF
+
+/*
+ * (i / 32) ^ (1 / 2.2) in Q15. PCC works on gamma encoded pixels, so a
+ * luminance ratio k needs a pixel scale of k ^ (1 / 2.2).
+ */
+static const u16 dc_dim_gamma_lut[DC_DIM_LUT_STEPS + 1] = {
+	0, 6781, 9292, 11173, 12734, 14093, 15311, 16422, 17450, 18409,
+	19312, 20167, 20981, 21758, 22504, 23221, 23912, 24580, 25227, 25855,
+	26465, 27058, 27636, 28201, 28751, 29290, 29817, 30333, 30838, 31334,
+	31821, 32299, 32768,
+};
+
+static bool dc_dimming;
+module_param(dc_dimming, bool, 0644);
+MODULE_PARM_DESC(dc_dimming, "Dim below the threshold with the PCC instead of panel PWM");
+
+static uint dc_dimming_threshold = DC_DIM_DEFAULT_THRESHOLD;
+module_param(dc_dimming_threshold, uint, 0644);
+MODULE_PARM_DESC(dc_dimming_threshold, "Lowest panel backlight level used when dc_dimming is on");
+
+static atomic_t dc_dim_alpha = ATOMIC_INIT(DC_DIM_ALPHA_ONE);
+static atomic_t dc_dim_pending = ATOMIC_INIT(0);
+static struct drm_crtc *dc_dim_crtc;
+
+static u32 dc_dim_ratio_to_alpha(u32 ratio)
+{
+	u32 pos = ratio * DC_DIM_LUT_STEPS;
+	u32 idx = pos >> DC_DIM_RATIO_SHIFT;
+	u32 frac = pos & ((1 << DC_DIM_RATIO_SHIFT) - 1);
+	u32 lo, hi;
+
+	if (idx >= DC_DIM_LUT_STEPS)
+		return DC_DIM_ALPHA_ONE;
+	lo = dc_dim_gamma_lut[idx];
+	hi = dc_dim_gamma_lut[idx + 1];
+	return lo + (((hi - lo) * frac) >> DC_DIM_RATIO_SHIFT);
+}
+
+/* Runs a commit with no changes, so the new PCC gets programmed */
+static void dc_dim_commit_work_fn(struct work_struct *work)
+{
+	struct drm_crtc *crtc = READ_ONCE(dc_dim_crtc);
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_state *state;
+	struct drm_crtc_state *crtc_state;
+	int ret;
+
+	if (!crtc)
+		return;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(crtc->dev, ctx, 0, ret);
+	state = drm_atomic_state_alloc(crtc->dev);
+	if (!state) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	state->acquire_ctx = &ctx;
+	crtc_state = drm_atomic_get_crtc_state(state, crtc);
+	if (IS_ERR(crtc_state))
+		ret = PTR_ERR(crtc_state);
+	else if (crtc_state->active)
+		ret = drm_atomic_commit(state);
+	drm_atomic_state_put(state);
+unlock:
+	DRM_MODESET_LOCK_ALL_END(crtc->dev, ctx, ret);
+	if (ret)
+		pr_debug("dc dimming commit failed: %d\n", ret);
+}
+static DECLARE_WORK(dc_dim_commit_work, dc_dim_commit_work_fn);
+
+u32 sde_cp_dc_dim_backlight(u32 bl_lvl)
+{
+	u32 threshold = READ_ONCE(dc_dimming_threshold);
+	u32 alpha = DC_DIM_ALPHA_ONE;
+
+	if (READ_ONCE(dc_dimming) && bl_lvl && bl_lvl < threshold) {
+		alpha = dc_dim_ratio_to_alpha(
+			(bl_lvl << DC_DIM_RATIO_SHIFT) / threshold);
+		bl_lvl = threshold;
+	}
+
+	if (atomic_xchg(&dc_dim_alpha, alpha) != alpha) {
+		atomic_set(&dc_dim_pending, 1);
+		queue_work(system_unbound_wq, &dc_dim_commit_work);
+	}
+	return bl_lvl;
+}
+
+static u32 dc_dim_scale(u32 coeff, u32 alpha)
+{
+	s64 v = sign_extend32(coeff, PCC_COEFF_SIGN_BIT);
+
+	return (u32)((v * alpha) >> 15) & PCC_COEFF_BITS_MASK;
+}
+
+static void dc_dim_scale_channel(struct drm_msm_pcc_coeff *c, u32 alpha)
+{
+	c->c = dc_dim_scale(c->c, alpha);
+	c->r = dc_dim_scale(c->r, alpha);
+	c->g = dc_dim_scale(c->g, alpha);
+	c->b = dc_dim_scale(c->b, alpha);
+	c->rg = dc_dim_scale(c->rg, alpha);
+	c->gb = dc_dim_scale(c->gb, alpha);
+	c->rb = dc_dim_scale(c->rb, alpha);
+	c->rgb = dc_dim_scale(c->rgb, alpha);
+}
+
+/*
+ * Returns the userspace PCC scaled by the DC dimming ratio in @out, or an
+ * identity PCC scaled by it when userspace has none. Returns false when
+ * DC dimming is not dimming anything.
+ */
+static bool dc_dim_build_pcc(const struct sde_hw_cp_cfg *hw_cfg,
+			     struct drm_msm_pcc *out)
+{
+	u32 alpha = atomic_read(&dc_dim_alpha);
+
+	if (alpha == DC_DIM_ALPHA_ONE)
+		return false;
+
+	if (hw_cfg->payload && hw_cfg->len == sizeof(*out)) {
+		memcpy(out, hw_cfg->payload, sizeof(*out));
+	} else {
+		memset(out, 0, sizeof(*out));
+		out->r.r = DC_DIM_ALPHA_ONE;
+		out->g.g = DC_DIM_ALPHA_ONE;
+		out->b.b = DC_DIM_ALPHA_ONE;
+	}
+
+	dc_dim_scale_channel(&out->r, alpha);
+	dc_dim_scale_channel(&out->g, alpha);
+	dc_dim_scale_channel(&out->b, alpha);
+	out->r_rr = dc_dim_scale(out->r_rr, alpha);
+	out->r_gg = dc_dim_scale(out->r_gg, alpha);
+	out->r_bb = dc_dim_scale(out->r_bb, alpha);
+	out->g_rr = dc_dim_scale(out->g_rr, alpha);
+	out->g_gg = dc_dim_scale(out->g_gg, alpha);
+	out->g_bb = dc_dim_scale(out->g_bb, alpha);
+	out->b_rr = dc_dim_scale(out->b_rr, alpha);
+	out->b_gg = dc_dim_scale(out->b_gg, alpha);
+	out->b_bb = dc_dim_scale(out->b_bb, alpha);
+	return true;
+}
+
+/* Remembers the DSI CRTC and marks its PCC dirty when the ratio changed */
+static void dc_dim_mark_pcc_dirty(struct drm_crtc *crtc,
+				  struct sde_crtc *sde_crtc)
+{
+	struct sde_cp_node *prop_node;
+	struct drm_encoder *enc;
+
+	if (!READ_ONCE(dc_dim_crtc)) {
+		drm_for_each_encoder_mask(enc, crtc->dev,
+					  crtc->state->encoder_mask) {
+			if (enc->encoder_type == DRM_MODE_ENCODER_DSI) {
+				WRITE_ONCE(dc_dim_crtc, crtc);
+				break;
+			}
+		}
+	}
+
+	if (crtc != READ_ONCE(dc_dim_crtc) ||
+	    !atomic_xchg(&dc_dim_pending, 0))
+		return;
+
+	list_for_each_entry(prop_node, &sde_crtc->cp_feature_list,
+			    cp_feature_list) {
+		if (prop_node->feature == SDE_CP_CRTC_DSPP_PCC) {
+			/* Same as a property update: off both lists, then dirty */
+			list_del_init(&prop_node->cp_dirty_list);
+			list_del_init(&prop_node->cp_active_list);
+			_sde_cp_update_list(prop_node, sde_crtc, true);
+			break;
+		}
+	}
+}
+
 #define setup_dspp_prop_install_funcs(func) \
 do { \
 	func[SDE_DSPP_PCC] = _dspp_pcc_install_property; \
@@ -315,7 +508,16 @@ static int _set_dspp_pcc_feature(struct sde_hw_dspp *hw_dspp,
 		ret = -EINVAL;
 	else if (!hw_dspp->ops.setup_pcc[hw_dspp->hw.disp_op])
 		ret = IS_DISP_OP_HFI(hw_dspp->hw.disp_op) ? 0 : -EINVAL;
-	else
+	else if (hw_crtc && &hw_crtc->base == READ_ONCE(dc_dim_crtc)) {
+		struct drm_msm_pcc dimmed;
+		struct sde_hw_cp_cfg cfg = *hw_cfg;
+
+		if (dc_dim_build_pcc(hw_cfg, &dimmed)) {
+			cfg.payload = &dimmed;
+			cfg.len = sizeof(dimmed);
+		}
+		hw_dspp->ops.setup_pcc[hw_dspp->hw.disp_op](hw_dspp, &cfg);
+	} else
 		hw_dspp->ops.setup_pcc[hw_dspp->hw.disp_op](hw_dspp, hw_cfg);
 	return ret;
 }
@@ -2187,6 +2389,11 @@ static void _sde_cp_crtc_commit_feature(struct sde_cp_node *prop_node,
 		}
 	}
 
+	if (prop_node->feature == SDE_CP_CRTC_DSPP_PCC &&
+	    &sde_crtc->base == READ_ONCE(dc_dim_crtc) &&
+	    atomic_read(&dc_dim_alpha) != DC_DIM_ALPHA_ONE)
+		feature_enabled = true;
+
 	if (feature_enabled) {
 		DRM_DEBUG_DRIVER("Add feature to active list %d\n",
 				prop_node->property_id);
@@ -2764,6 +2971,7 @@ void sde_cp_crtc_apply_properties(struct drm_crtc *crtc)
 
 	disable_pending_cp = sde_crtc->disable_pending_cp;
 	sde_crtc->disable_pending_cp = false;
+	dc_dim_mark_pcc_dirty(crtc, sde_crtc);
 	if (list_empty(&sde_crtc->cp_dirty_list) &&
 			list_empty(&sde_crtc->ad_dirty) &&
 			list_empty(&sde_crtc->ad_active) &&

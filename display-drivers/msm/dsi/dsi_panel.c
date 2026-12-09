@@ -20,6 +20,7 @@
 #include "sde_vdc_helper.h"
 #include "sde_hw_catalog.h"
 #include "dsi_hfi.h"
+#include "sde_color_processing.h"
 
 #if IS_ENABLED(CONFIG_ISL97900_LED)
 #include <misc/isl97900_led.h>
@@ -906,6 +907,10 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		rc = backlight_device_set_brightness(bl->raw_bd, bl_lvl);
 		break;
 	case DSI_BACKLIGHT_DCS:
+		/* AOD brightness has its own doze commands, leave it alone */
+		if (panel->power_mode != SDE_MODE_DPMS_LP1 &&
+		    panel->power_mode != SDE_MODE_DPMS_LP2)
+			bl_lvl = sde_cp_dc_dim_backlight(bl_lvl);
 		rc = dsi_panel_update_backlight(panel, bl_lvl);
 		break;
 	case DSI_BACKLIGHT_EXTERNAL:
