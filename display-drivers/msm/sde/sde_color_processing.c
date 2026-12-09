@@ -118,6 +118,12 @@ static void _sde_cp_feature_set_state(struct drm_crtc *crtc, struct sde_cp_node 
 #define DC_DIM_LUT_STEPS	32
 /* Default threshold: about 20% of the 2047 normal (non-HBM) maximum */
 #define DC_DIM_DEFAULT_THRESHOLD	410
+/*
+ * How long to wait for a userspace commit to program a new PCC before
+ * running one ourselves. While anything is drawing, such as the brightness
+ * slider, userspace commits every frame and no extra commit is needed.
+ */
+#define DC_DIM_COMMIT_DELAY_MS	10
 #define PCC_COEFF_SIGN_BIT	17		/* PCC coefficients are 18 bit */
 #define PCC_COEFF_BITS_MASK	0x3FFFF
 
@@ -167,7 +173,8 @@ static void dc_dim_commit_work_fn(struct work_struct *work)
 	struct drm_crtc_state *crtc_state;
 	int ret;
 
-	if (!crtc)
+	/* A userspace commit already programmed the PCC */
+	if (!crtc || !atomic_read(&dc_dim_pending))
 		return;
 
 	DRM_MODESET_LOCK_ALL_BEGIN(crtc->dev, ctx, 0, ret);
@@ -188,24 +195,43 @@ unlock:
 	if (ret)
 		pr_debug("dc dimming commit failed: %d\n", ret);
 }
-static DECLARE_WORK(dc_dim_commit_work, dc_dim_commit_work_fn);
+static DECLARE_DELAYED_WORK(dc_dim_commit_work, dc_dim_commit_work_fn);
+
+static void dc_dim_set_alpha(u32 alpha)
+{
+	if (atomic_xchg(&dc_dim_alpha, alpha) != alpha) {
+		atomic_set(&dc_dim_pending, 1);
+		mod_delayed_work(system_unbound_wq, &dc_dim_commit_work,
+				 msecs_to_jiffies(DC_DIM_COMMIT_DELAY_MS));
+	}
+}
 
 u32 sde_cp_dc_dim_backlight(u32 bl_lvl)
 {
 	u32 threshold = READ_ONCE(dc_dimming_threshold);
 	u32 alpha = DC_DIM_ALPHA_ONE;
 
-	if (READ_ONCE(dc_dimming) && bl_lvl && bl_lvl < threshold) {
+	/*
+	 * Screen off: keep the current ratio. The PCC is restored with the
+	 * display, so turning back on at the same brightness does not show
+	 * frames at the threshold level before the dimmed PCC is back.
+	 */
+	if (!bl_lvl)
+		return bl_lvl;
+
+	if (READ_ONCE(dc_dimming) && bl_lvl < threshold) {
 		alpha = dc_dim_ratio_to_alpha(
 			(bl_lvl << DC_DIM_RATIO_SHIFT) / threshold);
 		bl_lvl = threshold;
 	}
 
-	if (atomic_xchg(&dc_dim_alpha, alpha) != alpha) {
-		atomic_set(&dc_dim_pending, 1);
-		queue_work(system_unbound_wq, &dc_dim_commit_work);
-	}
+	dc_dim_set_alpha(alpha);
 	return bl_lvl;
+}
+
+void sde_cp_dc_dim_reset(void)
+{
+	dc_dim_set_alpha(DC_DIM_ALPHA_ONE);
 }
 
 static u32 dc_dim_scale(u32 coeff, u32 alpha)

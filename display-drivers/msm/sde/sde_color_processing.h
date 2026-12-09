@@ -303,6 +303,12 @@ void sde_cp_crtc_apply_properties(struct drm_crtc *crtc);
 u32 sde_cp_dc_dim_backlight(u32 bl_lvl);
 
 /**
+ * sde_cp_dc_dim_reset: Stop DC dimming the picture, for AOD, whose
+ * brightness the panel sets with its own doze commands
+ */
+void sde_cp_dc_dim_reset(void);
+
+/**
  * sde_cp_crtc_get_property: Get value of color processing property
  *                                      for a crtc.
  *                                      Should be during atomic get property.

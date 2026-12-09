@@ -5956,6 +5956,9 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 		return -EINVAL;
 	}
 
+	/* AOD brightness comes from the doze commands; do not dim it further */
+	sde_cp_dc_dim_reset();
+
 	mutex_lock(&panel->panel_lock);
 	if (!panel->panel_initialized)
 		goto exit;
@@ -5992,6 +5995,9 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 		DSI_ERR("invalid params\n");
 		return -EINVAL;
 	}
+
+	/* AOD brightness comes from the doze commands; do not dim it further */
+	sde_cp_dc_dim_reset();
 
 	mutex_lock(&panel->panel_lock);
 	if (!panel->panel_initialized)
