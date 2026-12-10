@@ -36,7 +36,12 @@
 #define IPA_LAN_AGGR_PKT_CNT 1
 #define IPA_LAN_NAPI_MAX_FRAMES (NAPI_WEIGHT / IPA_LAN_AGGR_PKT_CNT)
 #define IPA_LAST_DESC_CNT 0xFFFF
-#define POLLING_INACTIVITY_RX 40
+/*
+ * Empty ~1 ms polls before rx goes back to interrupts. Was 40: each lone
+ * packet then woke a CPU every millisecond for 40 ms. A busy pipe has data
+ * on nearly every poll, so 10 keeps polling under load.
+ */
+#define POLLING_INACTIVITY_RX 10
 #define POLLING_MIN_SLEEP_RX 1010
 #define POLLING_MAX_SLEEP_RX 1050
 #define POLLING_INACTIVITY_TX 40

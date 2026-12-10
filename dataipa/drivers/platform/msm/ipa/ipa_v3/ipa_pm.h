@@ -15,7 +15,13 @@
 #define IPA_PM_MAX_EX_CL 64
 #define IPA_PM_THRESHOLD_MAX 5
 #define IPA_PM_EXCEPTION_MAX 5
-#define IPA_PM_DEFERRED_TIMEOUT 100
+/*
+ * How long a client keeps its IPA clock vote and wakelock after the last
+ * packet, in ms. Was 100: with the screen off every stray packet then held the
+ * phone out of suspend for 100+ ms. Traffic that keeps coming re-arms it, and
+ * the suspend callback drops pending votes itself, so 30 ms loses nothing.
+ */
+#define IPA_PM_DEFERRED_TIMEOUT 30
 
 /*
  * ipa_pm group names
