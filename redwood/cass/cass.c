@@ -938,6 +938,9 @@ static void cass_panel_event(enum panel_event_notifier_tag tag,
 	if (READ_ONCE(cass_screen_off) == off)
 		return;
 	WRITE_ONCE(cass_screen_off, off);
+	/* let teo stop the tick more readily while the screen is off */
+	if (IS_BUILTIN(CONFIG_CPU_IDLE_GOV_TEO))
+		teo_set_screen_off(off);
 	schedule_work(&cass_caps_work);
 }
 
