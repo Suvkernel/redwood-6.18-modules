@@ -57,6 +57,7 @@
 #include "msm_mmu.h"
 #include "sde_wb.h"
 #include "sde_dbg.h"
+#include "sde_color_processing.h"
 #include "hfi_msm_drv.h"
 #include <linux/msm_hdcp.h>
 
@@ -2590,6 +2591,8 @@ static void __exit msm_drm_unregister(void)
 	sde_shd_unregister();
 	msm_lsr_exit();
 	platform_driver_unregister(&msm_platform_driver);
+	/* A late backlight write may still have queued DC dimming work */
+	sde_cp_dc_dim_cleanup();
 }
 
 module_init(msm_drm_register);

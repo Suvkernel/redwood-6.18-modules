@@ -297,16 +297,23 @@ void sde_cp_crtc_apply_properties(struct drm_crtc *crtc);
 /**
  * sde_cp_dc_dim_backlight: Apply DC dimming to a panel backlight request
  * @bl_lvl: requested panel backlight level
+ * @bl_max: panel maximum backlight level; the threshold is never above it
  * Returns the level to send to the panel. Below the DC dimming threshold
  * this is the threshold, and the rest of the dimming is done in the PCC.
  */
-u32 sde_cp_dc_dim_backlight(u32 bl_lvl);
+u32 sde_cp_dc_dim_backlight(u32 bl_lvl, u32 bl_max);
 
 /**
  * sde_cp_dc_dim_reset: Stop DC dimming the picture, for AOD, whose
  * brightness the panel sets with its own doze commands
  */
 void sde_cp_dc_dim_reset(void);
+
+/**
+ * sde_cp_dc_dim_cleanup: Forget the DC dimming CRTC and wait for any
+ * pending DC dimming commit, before the CRTC or the module goes away
+ */
+void sde_cp_dc_dim_cleanup(void);
 
 /**
  * sde_cp_crtc_get_property: Get value of color processing property

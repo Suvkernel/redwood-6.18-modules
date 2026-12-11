@@ -119,6 +119,12 @@ static void _sde_cp_feature_set_state(struct drm_crtc *crtc, struct sde_cp_node 
 /* Default threshold: about 20% of the 2047 normal (non-HBM) maximum */
 #define DC_DIM_DEFAULT_THRESHOLD	410
 /*
+ * Highest threshold honoured. The panel is held at the threshold, so a
+ * larger value would push all lower brightness into the HBM range; larger
+ * writes are clamped to this.
+ */
+#define DC_DIM_MAX_THRESHOLD		2047
+/*
  * How long to wait for a userspace commit to program a new PCC before
  * running one ourselves. While anything is drawing, such as the brightness
  * slider, userspace commits every frame and no extra commit is needed.
@@ -144,7 +150,7 @@ MODULE_PARM_DESC(dc_dimming, "Dim below the threshold with the PCC instead of pa
 
 static uint dc_dimming_threshold = DC_DIM_DEFAULT_THRESHOLD;
 module_param(dc_dimming_threshold, uint, 0644);
-MODULE_PARM_DESC(dc_dimming_threshold, "Lowest panel backlight level used when dc_dimming is on");
+MODULE_PARM_DESC(dc_dimming_threshold, "Lowest panel backlight level used when dc_dimming is on (at most 2047)");
 
 static atomic_t dc_dim_alpha = ATOMIC_INIT(DC_DIM_ALPHA_ONE);
 static atomic_t dc_dim_pending = ATOMIC_INIT(0);
@@ -206,9 +212,10 @@ static void dc_dim_set_alpha(u32 alpha)
 	}
 }
 
-u32 sde_cp_dc_dim_backlight(u32 bl_lvl)
+u32 sde_cp_dc_dim_backlight(u32 bl_lvl, u32 bl_max)
 {
-	u32 threshold = READ_ONCE(dc_dimming_threshold);
+	u32 threshold = min3(READ_ONCE(dc_dimming_threshold),
+			     (u32)DC_DIM_MAX_THRESHOLD, bl_max);
 	u32 alpha = DC_DIM_ALPHA_ONE;
 
 	/*
@@ -232,6 +239,13 @@ u32 sde_cp_dc_dim_backlight(u32 bl_lvl)
 void sde_cp_dc_dim_reset(void)
 {
 	dc_dim_set_alpha(DC_DIM_ALPHA_ONE);
+}
+
+void sde_cp_dc_dim_cleanup(void)
+{
+	/* The commit work returns early once it sees no CRTC */
+	WRITE_ONCE(dc_dim_crtc, NULL);
+	cancel_delayed_work_sync(&dc_dim_commit_work);
 }
 
 static u32 dc_dim_scale(u32 coeff, u32 alpha)
@@ -3500,6 +3514,10 @@ void sde_cp_crtc_destroy_properties(struct drm_crtc *crtc)
 		DRM_ERROR("invalid sde_crtc %pK\n", sde_crtc);
 		return;
 	}
+
+	/* Stop DC dimming from committing on a CRTC that is going away */
+	if (crtc == READ_ONCE(dc_dim_crtc))
+		sde_cp_dc_dim_cleanup();
 
 	list_for_each_entry_safe(prop_node, n, &sde_crtc->cp_feature_list,
 				 cp_feature_list) {

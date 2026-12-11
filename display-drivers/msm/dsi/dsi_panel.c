@@ -910,7 +910,8 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		/* AOD brightness has its own doze commands, leave it alone */
 		if (panel->power_mode != SDE_MODE_DPMS_LP1 &&
 		    panel->power_mode != SDE_MODE_DPMS_LP2)
-			bl_lvl = sde_cp_dc_dim_backlight(bl_lvl);
+			bl_lvl = sde_cp_dc_dim_backlight(bl_lvl,
+							 bl->bl_max_level);
 		rc = dsi_panel_update_backlight(panel, bl_lvl);
 		break;
 	case DSI_BACKLIGHT_EXTERNAL:
