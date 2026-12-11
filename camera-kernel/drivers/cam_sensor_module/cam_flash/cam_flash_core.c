@@ -16,6 +16,19 @@
 static uint default_on_timer = 2;
 module_param(default_on_timer, uint, 0644);
 
+/*
+ * Flashlight current in mA. The flashlight (Quick Settings tile and torch
+ * apps) reaches the driver as a widget request, which the HAL sends at
+ * 125 mA on redwood, a quarter of the torch's 500 mA limit. A non-zero
+ * value replaces that for the flashlight only; the camera's own video
+ * light and pre-flash keep the HAL's current. 0 keeps the HAL's value.
+ * The torch's limit from the device tree still applies.
+ */
+#define FLASHLIGHT_MIN_MA		25
+static unsigned int flashlight_ma;
+module_param(flashlight_ma, uint, 0644);
+MODULE_PARM_DESC(flashlight_ma, "Flashlight current in mA (0 = what the camera HAL asks for)");
+
 int cam_flash_led_prepare(struct led_trigger *trigger, int options,
 	int *max_current, bool is_wled)
 {
@@ -1826,9 +1839,16 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 			fctrl->nrt_info.cmn_attr.cmd_type =
 				CAMERA_SENSOR_FLASH_CMD_TYPE_WIDGET;
 
-			for (i = 0; i < flash_operation_info->count; i++)
+			for (i = 0; i < flash_operation_info->count; i++) {
+				unsigned int ma = READ_ONCE(flashlight_ma);
+
 				fctrl->nrt_info.led_current_ma[i] =
 					flash_operation_info->led_current_ma[i];
+				/* Only a lit LED gets the flashlight current */
+				if (ma && fctrl->nrt_info.led_current_ma[i])
+					fctrl->nrt_info.led_current_ma[i] =
+						max_t(unsigned int, ma, FLASHLIGHT_MIN_MA);
+			}
 
 			rc = fctrl->func_tbl.apply_setting(fctrl, 0);
 			if (rc)
