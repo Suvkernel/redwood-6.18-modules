@@ -15,11 +15,14 @@
 #include <linux/device.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/pm_qos.h>
 #include <linux/power_supply.h>
 #include <linux/slab.h>
+#include <linux/soc/qcom/panel_event_notifier.h>
 #include <linux/thermal.h>
 #include <linux/workqueue.h>
+#include <drm/drm_panel.h>
 
 static char *board_sensor = "VIRTUAL-SENSOR";
 module_param(board_sensor, charp, 0444);
@@ -46,8 +49,8 @@ static ssize_t name##_store(struct device *d, struct device_attribute *a,	\
 }										\
 static DEVICE_ATTR(name, 0664, name##_show, name##_store)
 
-#define STR_NODE(name, mode)							\
-static char name##_buf[128];							\
+#define STR_NODE_INIT(name, mode, init_str)					\
+static char name##_buf[128] = init_str;						\
 static DEFINE_MUTEX(name##_lock);						\
 static ssize_t name##_show(struct device *d, struct device_attribute *a,	\
 			   char *buf)						\
@@ -69,6 +72,8 @@ static ssize_t name##_store(struct device *d, struct device_attribute *a,	\
 }										\
 static DEVICE_ATTR(name, mode, name##_show, name##_store)
 
+#define STR_NODE(name, mode) STR_NODE_INIT(name, mode, "")
+
 INT_NODE(sconfig);
 INT_NODE(balance_mode);
 INT_NODE(temp_state);
@@ -78,9 +83,18 @@ INT_NODE(market_download_limit);
 INT_NODE(flash_state);
 INT_NODE(wifi_limit);
 INT_NODE(poor_modem_limit);
+INT_NODE(cpu_nolimit_temp);
+INT_NODE(charger_only_index);
+INT_NODE(atc_enable);
 STR_NODE(boost, 0644);
 STR_NODE(board_sensor_temp, 0664);
 STR_NODE(board_sensor_second_temp, 0664);
+STR_NODE(board_sensor_temp_comp, 0664);
+STR_NODE(board_sensor_other_temp, 0664);
+STR_NODE(board_sensor_charge_temp, 0664);
+STR_NODE_INIT(ambient_sensor_temp, 0664, "0\n");
+STR_NODE(ambient_sensor, 0664);
+STR_NODE(display_therm_temp, 0664);
 
 static ssize_t board_sensor_show(struct device *d, struct device_attribute *a, char *buf)
 {
@@ -88,10 +102,88 @@ static ssize_t board_sensor_show(struct device *d, struct device_attribute *a, c
 }
 static DEVICE_ATTR(board_sensor, 0444, board_sensor_show, NULL);
 
-/* nothing on 6.12 says when the panel turns off; report it on */
+static atomic_t screen_state = ATOMIC_INIT(1);
+static void *mt_panel_cookie;
+static int mt_panel_tries;
+
+static void mt_screen_notify_fn(struct work_struct *work)
+{
+	if (msg_dev)
+		sysfs_notify(&msg_dev->kobj, NULL, "screen_state");
+}
+
+static DECLARE_WORK(mt_screen_notify_work, mt_screen_notify_fn);
+
+static void mt_panel_event(enum panel_event_notifier_tag tag,
+			   struct panel_event_notification *notification, void *data)
+{
+	int state;
+
+	if (!notification)
+		return;
+
+	switch (notification->notif_type) {
+	case DRM_PANEL_EVENT_UNBLANK:
+		state = 1;
+		break;
+	case DRM_PANEL_EVENT_BLANK:
+	case DRM_PANEL_EVENT_BLANK_LP:
+		if (notification->notif_data.early_trigger)
+			return;
+		state = 0;
+		break;
+	default:
+		return;
+	}
+
+	if (atomic_xchg(&screen_state, state) != state)
+		schedule_work(&mt_screen_notify_work);
+}
+
+static void mt_panel_find(struct work_struct *work);
+static DECLARE_DELAYED_WORK(mt_panel_work, mt_panel_find);
+
+/* the bootloader picks the panel, so try both of redwood's */
+static const char *const mt_panels[] = {
+	"qcom,mdss_dsi_m20_36_02_0a_dsc_vid",
+	"qcom,mdss_dsi_m20_42_0d_0b_dsc_vid",
+};
+
+static void mt_panel_find(struct work_struct *work)
+{
+	struct drm_panel *panel = ERR_PTR(-ENODEV);
+	struct device_node *np;
+	void *cookie;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(mt_panels) && IS_ERR(panel); i++) {
+		np = of_find_node_by_name(NULL, mt_panels[i]);
+		if (!np)
+			continue;
+		panel = of_drm_find_panel(np);
+		of_node_put(np);
+	}
+	if (IS_ERR(panel)) {
+		if (++mt_panel_tries < 60)
+			schedule_delayed_work(&mt_panel_work, 2 * HZ);
+		else
+			pr_info("mi_thermal: panel not found, screen_state stays static\n");
+		return;
+	}
+
+	cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
+					       PANEL_EVENT_NOTIFIER_CLIENT_THERMAL,
+					       panel, mt_panel_event, NULL);
+	if (IS_ERR(cookie)) {
+		pr_warn("mi_thermal: panel notifier register failed: %ld\n", PTR_ERR(cookie));
+		return;
+	}
+	mt_panel_cookie = cookie;
+}
+
 static ssize_t screen_state_show(struct device *d, struct device_attribute *a, char *buf)
 {
-	return sysfs_emit(buf, "1\n");
+	return sysfs_emit(buf, "%d\n", atomic_read(&screen_state));
 }
 static DEVICE_ATTR(screen_state, 0444, screen_state_show, NULL);
 
@@ -170,12 +262,21 @@ static struct attribute *msg_attrs[] = {
 	&dev_attr_board_sensor.attr,
 	&dev_attr_board_sensor_temp.attr,
 	&dev_attr_board_sensor_second_temp.attr,
+	&dev_attr_board_sensor_temp_comp.attr,
+	&dev_attr_board_sensor_other_temp.attr,
+	&dev_attr_board_sensor_charge_temp.attr,
+	&dev_attr_ambient_sensor_temp.attr,
+	&dev_attr_ambient_sensor.attr,
+	&dev_attr_display_therm_temp.attr,
 	&dev_attr_charger_temp.attr,
 	&dev_attr_modem_limit.attr,
 	&dev_attr_market_download_limit.attr,
 	&dev_attr_flash_state.attr,
 	&dev_attr_wifi_limit.attr,
 	&dev_attr_poor_modem_limit.attr,
+	&dev_attr_cpu_nolimit_temp.attr,
+	&dev_attr_charger_only_index.attr,
+	&dev_attr_atc_enable.attr,
 	&dev_attr_screen_state.attr,
 	&dev_attr_usb_online.attr,
 	NULL,
@@ -467,6 +568,7 @@ static int __init mi_thermal_init(void)
 		usb_changed(&usb_nb, 0, usb);
 		power_supply_put(usb);
 	}
+	schedule_delayed_work(&mt_panel_work, 0);
 	return 0;
 }
 
@@ -474,6 +576,10 @@ static void __exit mi_thermal_exit(void)
 {
 	int cpu;
 
+	cancel_delayed_work_sync(&mt_panel_work);
+	if (mt_panel_cookie)
+		panel_event_notifier_unregister(mt_panel_cookie);
+	cancel_work_sync(&mt_screen_notify_work);
 	power_supply_unreg_notifier(&usb_nb);
 	cancel_delayed_work_sync(&sc_work);
 	sc_release();
