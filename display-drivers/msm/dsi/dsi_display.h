@@ -449,6 +449,12 @@ int dsi_display_drm_ext_bridge_init(struct dsi_display *display,
  *
  * Return: error code.
  */
+/**
+ * dsi_display_set_mm_scale() - Scale the physical size reported to userspace
+ * @scale: factor; 0 or 1 reports millimetres
+ */
+void dsi_display_set_mm_scale(unsigned int scale);
+
 int dsi_display_get_info(struct drm_connector *connector,
 		struct msm_display_info *info, void *disp);
 

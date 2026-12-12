@@ -7764,6 +7764,20 @@ error:
 	return rc;
 }
 
+/*
+ * Factor applied to the physical panel size reported to userspace. AOSP
+ * reads it in millimetres as DRM defines it; HyperOS' display userspace
+ * reads it in tenths of a millimetre, so mi_disp (loaded only on HyperOS)
+ * raises it to 10.
+ */
+static unsigned int dsi_display_mm_scale = 1;
+
+void dsi_display_set_mm_scale(unsigned int scale)
+{
+	WRITE_ONCE(dsi_display_mm_scale, scale ? scale : 1);
+}
+EXPORT_SYMBOL_GPL(dsi_display_set_mm_scale);
+
 int dsi_display_get_info(struct drm_connector *connector,
 		struct msm_display_info *info, void *disp)
 {
@@ -7812,8 +7826,8 @@ int dsi_display_get_info(struct drm_connector *connector,
 	else if (!strcmp(display->display_type, "secondary"))
 		info->display_type = SDE_CONNECTOR_SECONDARY;
 
-	info->width_mm = phy_props.panel_width_mm;
-	info->height_mm = phy_props.panel_height_mm;
+	info->width_mm = phy_props.panel_width_mm * READ_ONCE(dsi_display_mm_scale);
+	info->height_mm = phy_props.panel_height_mm * READ_ONCE(dsi_display_mm_scale);
 	info->max_width = 1920;
 	info->max_height = 1080;
 	info->qsync_min_fps = display->panel->qsync_caps.qsync_min_fps;

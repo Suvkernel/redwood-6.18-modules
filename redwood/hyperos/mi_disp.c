@@ -66,6 +66,10 @@ static unsigned int doze_lbm_brightness = 20;
 module_param(doze_lbm_brightness, uint, 0644);
 MODULE_PARM_DESC(doze_lbm_brightness, "Panel backlight level for DOZE_BRIGHTNESS_LBM (0 = disabled)");
 
+static unsigned int panel_mm_scale = 10;
+module_param(panel_mm_scale, uint, 0444);
+MODULE_PARM_DESC(panel_mm_scale, "Factor for the panel size msm_drm reports; HyperOS reads tenths of a millimetre");
+
 /* A client that registers for events and never reads must not grow the queue forever */
 #define MI_DISP_MAX_QUEUED 64
 
@@ -857,6 +861,7 @@ static int __init mi_disp_init(void)
 		goto err_destroy_dsi0_device;
 	}
 
+	dsi_display_set_mm_scale(panel_mm_scale);
 	pr_info("mi_disp: panel %s, max brightness %u\n", panel_name, get_max_brightness());
 	return 0;
 
@@ -880,6 +885,7 @@ err_destroy_class:
 
 static void __exit mi_disp_exit(void)
 {
+	dsi_display_set_mm_scale(1);
 
 	if (mi_disp_dsi1_dev)
 		device_unregister(mi_disp_dsi1_dev);

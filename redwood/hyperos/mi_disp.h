@@ -231,4 +231,7 @@ struct disp_event_resp {
 #define MI_DISP_IOCTL_GET_FEATURE \
 	_IOWR(MI_DISP_IOCTL_MAGIC, 15, struct disp_feature_req)
 
+/* From msm_drm: scale of the panel size reported to userspace */
+void dsi_display_set_mm_scale(unsigned int scale);
+
 #endif /* _MI_DISP_H_ */

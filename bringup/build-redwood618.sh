@@ -29,6 +29,8 @@ for m in $mods; do
 		sed -e "/EXPORT_SYMBOL/d" -e "/MODULE_/d" $K/lib/crc/crc8.c > $W/speaker/crc8.c ;;
 	btfmslim)
 		E="$W/btpower/Module.symvers" ;;
+	hyperos)
+		E="$R/vb/display-drivers/Module.symvers" ;;
 	irspi)
 		cp $K/drivers/media/rc/ir-spi.c $W/irspi/ ;;
 	esac
