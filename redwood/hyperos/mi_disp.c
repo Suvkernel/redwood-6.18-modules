@@ -58,6 +58,14 @@ static unsigned int max_brightness;
 module_param(max_brightness, uint, 0444);
 MODULE_PARM_DESC(max_brightness, "Maximum brightness level; 0 = the panel backlight's own maximum");
 
+static unsigned int doze_hbm_brightness = 110;
+module_param(doze_hbm_brightness, uint, 0644);
+MODULE_PARM_DESC(doze_hbm_brightness, "Panel backlight level for DOZE_BRIGHTNESS_HBM (0 = disabled)");
+
+static unsigned int doze_lbm_brightness = 20;
+module_param(doze_lbm_brightness, uint, 0644);
+MODULE_PARM_DESC(doze_lbm_brightness, "Panel backlight level for DOZE_BRIGHTNESS_LBM (0 = disabled)");
+
 /* A client that registers for events and never reads must not grow the queue forever */
 #define MI_DISP_MAX_QUEUED 64
 
@@ -186,6 +194,31 @@ static int sync_from_backlight(void)
 	return atomic_read(&current_brightness);
 }
 
+/* doze_brightness values HyperOS writes */
+#define MI_DISP_DOZE_HBM	1
+#define MI_DISP_DOZE_LBM	2
+
+static void mi_disp_apply_doze_brightness(int mode)
+{
+	unsigned int target, max_b;
+
+	if (mode == MI_DISP_DOZE_HBM)
+		target = READ_ONCE(doze_hbm_brightness);
+	else if (mode == MI_DISP_DOZE_LBM)
+		target = READ_ONCE(doze_lbm_brightness);
+	else
+		return;
+
+	if (!target)
+		return;
+
+	max_b = get_max_brightness();
+	if (target > max_b)
+		target = max_b;
+
+	sync_to_backlight((int)target);
+}
+
 /*
  * The bootloader names the panel it brought up in the kernel cmdline, as
  * "msm_drm.dsi_display0=qcom,mdss_dsi_m20_36_02_0a_dsc_vid:...". The stock
@@ -310,6 +343,7 @@ static ssize_t doze_brightness_store(struct device *d, struct device_attribute *
 	if (kstrtoint(buf, 10, &val))
 		return -EINVAL;
 	atomic_set(&current_doze_brightness, val);
+	mi_disp_apply_doze_brightness(val);
 	return len;
 }
 static DEVICE_ATTR_RW(doze_brightness);
@@ -590,6 +624,7 @@ static long mi_disp_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
 		atomic_set(&current_doze_brightness, req.doze_brightness);
+		mi_disp_apply_doze_brightness((int)req.doze_brightness);
 		mi_disp_broadcast_event(req.base.disp_id > 1 ? 1 : req.base.disp_id,
 					MI_DISP_EVENT_DOZE, req.doze_brightness);
 		return 0;
