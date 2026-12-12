@@ -3176,11 +3176,19 @@ static const struct dev_pm_ops fts_dev_pm_ops = {
 /*****************************************************************************
  * TP Driver
  *****************************************************************************/
-/* The panel names its touch controller on two ID pins: high, low is FocalTech */
+/*
+ * The panel names its touch controller on two ID pins: high, low is FocalTech
+ * and low, high is Goodix. Replacement panels do not always strap the pins,
+ * and the stock 5.4 driver only stepped aside on the Goodix reading, leaving
+ * every other value to the chip ID check. Do the same: 0 = FocalTech,
+ * -ENODEV = Goodix, FTS_PANEL_UNKNOWN = let the chip ID decide.
+ */
+#define FTS_PANEL_UNKNOWN 1
+
 static int fts_ts_check_panel(struct device *dev)
 {
 	struct gpio_desc *id0, *id1;
-	int count, ret;
+	int count, ret, v0, v1;
 
 	count = gpiod_count(dev, "xiaomi,panel-id");
 	if (count == -ENOENT)
@@ -3197,7 +3205,15 @@ static int fts_ts_check_panel(struct device *dev)
 		return PTR_ERR(id1);
 	}
 
-	ret = (gpiod_get_value_cansleep(id0) && !gpiod_get_value_cansleep(id1)) ? 0 : -ENODEV;
+	v0 = gpiod_get_value_cansleep(id0);
+	v1 = gpiod_get_value_cansleep(id1);
+	FTS_INFO("TP ID pins: %d, %d", v0, v1);
+	if (v0 && !v1)
+		ret = 0;
+	else if (!v0 && v1)
+		ret = -ENODEV;
+	else
+		ret = FTS_PANEL_UNKNOWN;
 	gpiod_put(id1);
 	gpiod_put(id0);
 	return ret;
@@ -3209,10 +3225,21 @@ static int fts_ts_probe(struct spi_device *spi)
 	struct fts_ts_data *ts_data = NULL;
 
 	ret = fts_ts_check_panel(&spi->dev);
-	if (ret) {
+	if (ret < 0) {
 		if (ret == -ENODEV)
 			FTS_INFO("TP is Goodix, leaving it to the Goodix driver");
 		return ret;
+	}
+	if (ret == FTS_PANEL_UNKNOWN) {
+		static bool goodix_first;
+
+		/* Goodix loads right after us and checks its own chip ID */
+		if (!goodix_first) {
+			goodix_first = true;
+			FTS_INFO("TP ID pins unknown, letting the Goodix driver try first");
+			return -EPROBE_DEFER;
+		}
+		FTS_INFO("TP ID pins unknown, checking the FocalTech chip ID");
 	}
 
 	FTS_INFO("Touch Screen(SPI BUS) driver probe...");
