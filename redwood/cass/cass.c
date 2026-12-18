@@ -93,6 +93,18 @@ module_param(little_spill_pct, uint, 0644);
 MODULE_PARM_DESC(little_spill_pct,
 		 "Light work leaves the little CPUs only once none is idle or below this % busy");
 
+/*
+ * High priority workqueue workers run short driver work that something waits
+ * on: the camera request manager and sync callbacks, UFS clock gating. Packed
+ * onto a busy little CPU, the camera's waited 2-3 ms behind nice 0 threads in
+ * back camera preview while big CPUs idled, and the request manager warned of
+ * 6-15 ms delays. They take an idle CPU like other unpacked wakeups.
+ */
+static bool hipri_wq_spread = true;
+module_param(hipri_wq_spread, bool, 0644);
+MODULE_PARM_DESC(hipri_wq_spread,
+		 "High priority workqueue workers take an idle CPU instead of a busy little one");
+
 static bool rt_little = true;
 module_param(rt_little, bool, 0644);
 MODULE_PARM_DESC(rt_little,
@@ -467,6 +479,9 @@ static bool cass_light(struct task_struct *p, unsigned long p_util)
 
 	/* cpumask_first() of an empty mask is nr_cpu_ids, which has no capacity to read */
 	if (cpumask_empty(&cass_little_mask) || uclamp_eff_value(p, UCLAMP_MIN))
+		return false;
+
+	if (READ_ONCE(hipri_wq_spread) && (p->flags & PF_WQ_WORKER) && task_nice(p) < 0)
 		return false;
 	little = arch_scale_cpu_capacity(cpumask_first(&cass_little_mask));
 
