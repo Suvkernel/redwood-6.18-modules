@@ -1063,6 +1063,7 @@ static void _sde_kms_drm_check_dpms(struct drm_atomic_state *old_state,
 	struct drm_connector_state *old_conn_state;
 	struct drm_crtc_state *old_crtc_state;
 	struct drm_crtc *crtc;
+	struct drm_encoder *encoder;
 	struct sde_connector *c_conn;
 	struct sde_encoder_virt *sde_enc;
 	int i, old_mode, new_mode, old_fps, new_fps;
@@ -1098,7 +1099,19 @@ static void _sde_kms_drm_check_dpms(struct drm_atomic_state *old_state,
 			pr_debug("change detected for connector:%s (power mode %d->%d, fps %d->%d)\n",
 				c_conn->name, old_mode, new_mode, old_fps, new_fps);
 
-			sde_enc = to_sde_encoder_virt(connector->encoder);
+			/*
+			 * On the first commit the connector is not bound to
+			 * its encoder until after the pre-commit call, so take
+			 * the encoder from the new state; with connector->encoder
+			 * the boot unblank went out tagged secondary and no
+			 * client got it.
+			 */
+			encoder = connector->state->best_encoder ?
+				connector->state->best_encoder : connector->encoder;
+			if (!encoder)
+				continue;
+
+			sde_enc = to_sde_encoder_virt(encoder);
 			if (sde_enc && sde_enc->disp_info.event_notification_disabled)
 				continue;
 
@@ -1113,8 +1126,7 @@ static void _sde_kms_drm_check_dpms(struct drm_atomic_state *old_state,
 			if (!c_conn->panel)
 				continue;
 
-			panel_type = sde_encoder_is_primary_display(
-				connector->encoder) ?
+			panel_type = sde_encoder_is_primary_display(encoder) ?
 				PANEL_EVENT_NOTIFICATION_PRIMARY :
 				PANEL_EVENT_NOTIFICATION_SECONDARY;
 
