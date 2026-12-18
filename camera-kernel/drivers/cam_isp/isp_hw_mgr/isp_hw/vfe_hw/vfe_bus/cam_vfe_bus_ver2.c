@@ -1524,9 +1524,12 @@ static int cam_vfe_bus_start_wm(
 		rsrc_data->index, (uint32_t) rsrc_data->hw_regs->cfg,
 		rsrc_data->en_cfg);
 
-	/* enable wm at start */
-	cam_io_w_mb(rsrc_data->en_cfg,
-			common_data->mem_base + rsrc_data->hw_regs->cfg);
+	/*
+	 * Enable the WM in update_wm(), once a request gives it a buffer.
+	 * Stop leaves the address registers as they were, so a WM enabled
+	 * here without a buffer writes to the last session's IOVA, which a
+	 * new session may have reused for its preview buffers.
+	 */
 
 	wm_res->res_state = CAM_ISP_RESOURCE_STATE_STREAMING;
 
