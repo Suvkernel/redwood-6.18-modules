@@ -712,12 +712,24 @@ static void cass_find_lowest_rq(void *unused, struct task_struct *sched_ctx,
 				struct task_struct *exec_ctx, struct cpumask *lowest_mask,
 				int ret, int *lowest_cpu)
 {
-	int prime = READ_ONCE(cass_prime), this_cpu = task_cpu(exec_ctx);
+	/*
+	 * 7.3 proxy execution: find_lock_lowest_rq() passes no exec_ctx when it
+	 * pushes a task that is not running (find_lowest_rq() checks for that
+	 * itself). Fall back to the task being placed; reading task_cpu() of a
+	 * NULL exec_ctx oopsed in push_rt_tasks() with the rq lock held, and the
+	 * phone froze.
+	 */
+	struct task_struct *p = exec_ctx ?: sched_ctx;
+	int prime = READ_ONCE(cass_prime), this_cpu;
 	int cpu, pick = -1, other = -1;
+
+	if (!p)
+		return;
+	this_cpu = task_cpu(p);
 
 	if (!ret || !lowest_mask || !READ_ONCE(rt_little) || !READ_ONCE(rt_mode) ||
 	    cpumask_empty(&cass_little_mask) ||
-	    uclamp_eff_value(exec_ctx, UCLAMP_MIN) >
+	    uclamp_eff_value(p, UCLAMP_MIN) >
 	    arch_scale_cpu_capacity(cpumask_first(&cass_little_mask)))
 		return;
 
