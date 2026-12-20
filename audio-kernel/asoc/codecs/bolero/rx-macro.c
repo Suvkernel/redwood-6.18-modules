@@ -2391,6 +2391,11 @@ static int rx_macro_get_hph_pwr_mode(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/* the compander table to match the PA's LOHIFI, see wcd938x hph_lohifi */
+static bool hph_lohifi = true;
+module_param(hph_lohifi, bool, 0644);
+MODULE_PARM_DESC(hph_lohifi, "Use the LOHIFI compander table instead of ULP");
+
 static int rx_macro_put_hph_pwr_mode(struct snd_kcontrol *kcontrol,
 			       struct snd_ctl_elem_value *ucontrol)
 {
@@ -2402,7 +2407,8 @@ static int rx_macro_put_hph_pwr_mode(struct snd_kcontrol *kcontrol,
 	if (!rx_macro_get_data(component, &rx_dev, &rx_priv, __func__))
 		return -EINVAL;
 
-	rx_priv->hph_pwr_mode = ucontrol->value.integer.value[0];
+	rx_priv->hph_pwr_mode = hph_lohifi ? HPH_LOHIFI :
+						ucontrol->value.integer.value[0];
 	return 0;
 }
 

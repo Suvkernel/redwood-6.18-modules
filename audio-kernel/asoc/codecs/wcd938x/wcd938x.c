@@ -2703,6 +2703,16 @@ static int wcd938x_rx_hph_mode_get(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/*
+ * The mixer paths start the headphone PA in Class-H ULP and the headphone
+ * paths never raise it. ULP keeps the Class-H rail low, so loud treble
+ * transients clip on it and crackle. LOHIFI is the best mode a WCD9380 has
+ * (and what the vendor overlay uses), so play in it unless this is cleared.
+ */
+static bool hph_lohifi = true;
+module_param(hph_lohifi, bool, 0644);
+MODULE_PARM_DESC(hph_lohifi, "Play the headphones in LOHIFI instead of the low power modes");
+
 static int wcd938x_rx_hph_mode_put(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
@@ -2727,6 +2737,12 @@ static int wcd938x_rx_hph_mode_put(struct snd_kcontrol *kcontrol,
 			"%s:Invalid HPH Mode, default to class_AB\n",
 			__func__);
 		mode_val = CLS_H_ULP;
+	}
+	if (hph_lohifi) {
+		if (mode_val == CLS_H_ULP || mode_val == CLS_H_LP)
+			mode_val = CLS_H_LOHIFI;
+		else if (mode_val == CLS_AB_LP)
+			mode_val = CLS_AB_LOHIFI;
 	}
 	wcd938x->hph_mode = mode_val;
 	return 0;
