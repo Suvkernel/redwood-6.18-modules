@@ -1842,7 +1842,7 @@ static int sde_rsc_probe(struct platform_device *pdev)
 		 * use the power-domain to control the GDSC.
 		 * If device has single power domain, the power domain is attached to
 		 * device by core framework before probe callback is called, we can use
-		 * pm_runtime_get_sync(), pm_runtime_put_sync() API's directly on device
+		 * pm_runtime_resume_and_get(), pm_runtime_put_sync() API's directly on device
 		 * node to control the power domain after calling pm_runtime_enable() on
 		 * device
 		 */
@@ -1871,7 +1871,7 @@ static int sde_rsc_probe(struct platform_device *pdev)
 
 	if (rsc->pd_fs)
 		/* Enable display GDSC and move it to HW control mode */
-		ret = pm_runtime_get_sync(rsc->pd_fs);
+		ret = pm_runtime_resume_and_get(rsc->pd_fs);
 	else if (rsc->fs)
 		ret = regulator_enable(rsc->fs);
 	else

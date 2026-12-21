@@ -777,7 +777,7 @@ int sde_power_enable_power_domain(struct sde_power_handle *phandle,
 		if (atomic_read(&pd_handle->enabled) == 1)
 			return 0;
 
-		ret = pm_runtime_get_sync(pd); /* Enables pd if it exists */
+		ret = pm_runtime_resume_and_get(pd); /* Enables pd if it exists */
 		if (ret < 0) {
 			pr_err("failed to enable runtime PM for %s: %d\n",
 				pm_domain_name, ret);
