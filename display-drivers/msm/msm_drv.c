@@ -360,7 +360,8 @@ static irqreturn_t msm_irq(int irq, void *arg)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 
-	BUG_ON(!kms);
+	if (WARN_ON_ONCE(!kms))
+		return IRQ_NONE;
 
 	return kms->funcs->irq(kms);
 }
@@ -370,7 +371,8 @@ static void msm_irq_preinstall(struct drm_device *dev)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 
-	BUG_ON(!kms);
+	if (WARN_ON(!kms))
+		return;
 
 	kms->funcs->irq_preinstall(kms);
 }
@@ -380,7 +382,8 @@ static int msm_irq_postinstall(struct drm_device *dev)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 
-	BUG_ON(!kms);
+	if (WARN_ON(!kms))
+		return -EINVAL;
 
 	if (kms->funcs->irq_postinstall)
 		return kms->funcs->irq_postinstall(kms);
